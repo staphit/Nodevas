@@ -54,8 +54,8 @@ const (
 	interactiveQuiet = 20 * time.Minute
 	// endQuitGap spaces the Ctrl+C presses sent by End / quiet timeout. It
 	// is meant to fall inside the window in which a CLI such as Claude Code
-	// takes a second Ctrl+C as "exit". Not yet confirmed per CLI: the plan's
-	// live smoke test (§16.2 item 3) has not been recorded.
+	// takes a second Ctrl+C as "exit". Measured for OpenCode only so far
+	// (quitSequence; §16.2 item 3).
 	endQuitGap = 300 * time.Millisecond
 	// endGrace is how long End waits for the CLI to exit on its own (one that
 	// shuts down MCP servers first, as Codex does, takes a few seconds)
@@ -243,7 +243,7 @@ func (j *jobs) interactiveAttempt(ctx context.Context, r *run, wt Worktree, ir *
 		}
 		j.mu.Unlock()
 	}
-	cmd, err := ia.InteractiveCommand(job, adapter.RunEnv{
+	runEnv := adapter.RunEnv{
 		Binary:         bin,
 		Workdir:        wt.Path,
 		Branch:         wt.Branch,
@@ -256,10 +256,20 @@ func (j *jobs) interactiveAttempt(ctx context.Context, r *run, wt Worktree, ir *
 		Version:        j.agentVersion(job.Agent),
 		SessionID:      sessionID,
 		Resume:         resume,
-	})
+	}
+	cmd, err := ia.InteractiveCommand(job, runEnv)
 	if err != nil {
 		notRun()
 		return fail("%v", err)
+	}
+	// A prompt the command line does not carry is typed in once the TUI is
+	// ready (OpenCode resuming a session).
+	var typedPrompt string
+	if tp, ok := ia.(adapter.TypedPrompter); ok {
+		if typedPrompt, err = tp.TypedPrompt(job, runEnv); err != nil {
+			notRun()
+			return fail("%v", err)
+		}
 	}
 	if resume != "" {
 		j.mu.Lock()
@@ -270,6 +280,7 @@ func (j *jobs) interactiveAttempt(ctx context.Context, r *run, wt Worktree, ir *
 	// from where it ends now.
 	tail := j.prepareTranscriptTail(r, tailSession, wt.Path, resume != "")
 	defer tail.stop()
+	launched := time.Now()
 	term, err := j.c.startTerminal(cmd, initialCols, initialRows)
 	if err != nil {
 		notRun()
@@ -332,6 +343,14 @@ func (j *jobs) interactiveAttempt(ctx context.Context, r *run, wt Worktree, ir *
 		}, j.terms.wake)
 	}()
 	go s.writeLoop(term, s.stop)
+	if typedPrompt != "" {
+		stop := s.stop
+		go func() {
+			if s.typePrompt(typedPrompt, j.c.promptTimings(), stop) {
+				j.c.logf("run %s: typed the prompt into the resumed session", job.RunID)
+			}
+		}()
+	}
 
 	done := make(chan error, 1)
 	exitCode := -1
@@ -443,6 +462,13 @@ waitLoop:
 		return runnerwire.RunResult{}, true
 	}
 
+	// A CLI that picks its own session id (OpenCode) is asked for it, so the
+	// next turn can resume it; a resumed turn keeps the id it resumed
+	// (recordGlobalWork).
+	if finder, ok := ia.(adapter.SessionFinder); ok && resume == "" {
+		j.findSession(ctx, r, finder, runEnv, launched)
+	}
+
 	if stopped != "ended" || exitCode >= 0 {
 		j.emit(r, runnerwire.RunEvent{Type: runnerwire.EventLog, Text: fmt.Sprintf("%s exited with code %d", job.Agent, exitCode)})
 	}
@@ -504,9 +530,13 @@ func (j *jobs) endRun(runID string, noPR ...bool) {
 // quitSequence returns the key sequence used to ask agent's TUI to quit
 // gracefully: three Ctrl+C presses (endQuitGap apart), the first to interrupt
 // a turn in progress and the next two for the double Ctrl+C these TUIs take
-// as "exit". One sequence for every agent until the plan's live smoke test
-// (§16.2 item 3) fixes a per-agent table; the kill after endGrace covers a
-// CLI it does not stop.
+// as "exit". The kill after endGrace covers a CLI it does not stop.
+//
+// Measured live (§16.2 item 3, 2026-11-25) for OpenCode 1.18.20 only: one
+// Ctrl+C quits it at once, idle or mid-turn; with a permission menu showing,
+// the first closes the menu and the second quits. Three presses cover both.
+// Claude Code, Codex, Antigravity and Gemini are not measured yet, so every
+// agent gets the same sequence until they are.
 func quitSequence(agent string) []string {
 	switch agent {
 	default:
@@ -758,6 +788,8 @@ func (t *termRelay) reopen(s *termSession, term Terminal, note string) {
 	s.pending = append(s.pending, note...)
 	s.mu.Unlock()
 	s.typed.Store(false)
+	s.sawOutput.Store(false)
+	s.pasteMode.Store(false)
 	s.lastOutput.Store(now)
 	s.lastActive.Store(now)
 	if t.sessions == nil {
@@ -831,8 +863,13 @@ type termSession struct {
 	// typing: input from the hub reaches the program (remote typing allowed).
 	typing atomic.Bool
 	// typed: input from the hub reached it since this terminal opened.
-	typed   atomic.Bool
-	endOnce sync.Once
+	typed atomic.Bool
+	// sawOutput: the program has written something since this terminal
+	// opened; pasteMode: it last turned bracketed paste (mode 2004) on, not
+	// off. typePrompt reads both.
+	sawOutput atomic.Bool
+	pasteMode atomic.Bool
+	endOnce   sync.Once
 
 	mu        sync.Mutex
 	pending   []byte
@@ -900,6 +937,7 @@ func (s *termSession) recordVisibleLocked(p []byte) bool {
 // behind the session.
 func (s *termSession) readLoop(term Terminal, state func(string), wake func()) {
 	var scanner oscScanner
+	var paste pasteModeScanner
 	last := ""
 	buf := make([]byte, 32<<10)
 	for {
@@ -907,6 +945,10 @@ func (s *termSession) readLoop(term Terminal, state func(string), wake func()) {
 		if n > 0 {
 			chunk := buf[:n]
 			s.lastOutput.Store(time.Now().UnixNano())
+			if on, found := paste.feed(chunk); found {
+				s.pasteMode.Store(on)
+			}
+			s.sawOutput.Store(true)
 			for _, payload := range scanner.feed(chunk) {
 				if st := agentState(payload); st != "" && st != last {
 					last = st

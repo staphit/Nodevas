@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"reflect"
 	"strings"
 	"sync"
@@ -105,6 +106,15 @@ type Client struct {
 	// that is there by the time an End is handled.
 	interactiveExited func(runID string)
 	interactiveEnd    func(runID string)
+	// promptQuiet, promptWait and promptEnter override typedprompt.go's
+	// timings for a prompt the runner types into a TUI; zero uses the
+	// defaults there.
+	promptQuiet time.Duration
+	promptWait  time.Duration
+	promptEnter time.Duration
+	// sessionList runs an adapter's session list command (SessionFinder)
+	// and returns its standard output; nil runs it. Tests fake the CLI.
+	sessionList func(ctx context.Context, cmd *exec.Cmd) ([]byte, error)
 	// touchedPoll overrides how often a run's touched-files watcher polls
 	// git status; zero uses touchedPollInterval. Tests shorten it.
 	touchedPoll time.Duration

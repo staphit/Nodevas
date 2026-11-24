@@ -14,6 +14,7 @@ import {
   hasScreenMenuPrompt,
   keySequence,
   readCursorLines,
+  readScreenLines,
   terminalTheme,
   type TermKey,
 } from "./terminalKeys";
@@ -123,7 +124,7 @@ export default function RunTerminal({
     let lastScreenAsks = false;
     const inspectScreen = () => {
       const { lines, cursorRow } = readCursorLines(term);
-      const next = hasScreenMenuPrompt(lines, cursorRow);
+      const next = hasScreenMenuPrompt(lines, cursorRow, readScreenLines(term));
       if (next !== lastScreenAsks) {
         lastScreenAsks = next;
         callbacksRef.current.onScreenAsksChange?.(next);

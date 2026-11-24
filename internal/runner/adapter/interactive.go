@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"nodevas/internal/runnerwire"
 )
@@ -24,6 +25,27 @@ type Interactive interface {
 	// runner starts it attached to a pseudo-terminal, so Stdin, Stdout and
 	// Stderr are left unset. It may write files into env.TempDir.
 	InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, error)
+}
+
+// TypedPrompter is an Interactive adapter that, for some starts, leaves the
+// prompt off the command line: the runner types it into the TUI once the TUI
+// is ready (its first output, then a quiet spell), as a person would.
+type TypedPrompter interface {
+	// TypedPrompt is the text to type, or "" when the command line carries
+	// the prompt. It takes the RunEnv InteractiveCommand got, after that.
+	TypedPrompt(job runnerwire.Job, env RunEnv) (string, error)
+}
+
+// SessionFinder is an Interactive adapter whose TUI picks its own session
+// id, which the runner asks the CLI for once the TUI has exited, so that a
+// follow-up can resume the session.
+type SessionFinder interface {
+	// SessionListCommand lists the CLI's recent sessions, run in the
+	// worktree with the TUI's environment (the same data directory).
+	SessionListCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, error)
+	// FindSession picks out of that command's output the session the TUI
+	// in workdir used, the TUI having started at start; "" when none.
+	FindSession(out []byte, workdir string, start time.Time) string
 }
 
 // maxPromptArg is the longest initial prompt passed as an argument; a longer
@@ -271,8 +293,8 @@ var terminalEnv = []string{"TERM=xterm-256color", "COLORTERM=truecolor"}
 
 // InteractiveCommand starts the OpenCode TUI:
 //
-//	opencode <worktree> [-m <provider/model>] --prompt <prompt>    (1.x)
-//	opencode <worktree> --standalone --prompt <prompt>            (2.x)
+//	opencode <worktree> [-m <provider/model>] (--prompt <prompt> | --session <id>)   (1.x)
+//	opencode <worktree> --standalone (--prompt <prompt> | --session <id>)           (2.x)
 //
 // with OPENCODE_CONFIG_CONTENT as for a headless run, except that what a
 // headless run denies is asked about: someone is at the terminal. Checked
@@ -280,6 +302,12 @@ var terminalEnv = []string{"TERM=xterm-256color", "COLORTERM=truecolor"}
 // the TUI; --prompt: prompt to use). npm installs opencode as a .cmd shim on
 // Windows, so a prompt cmd.exe cannot pass on goes in the task file; reading
 // it, outside the worktree, is one of the things OpenCode asks about.
+//
+// A resumed session (--session <id>) gets no --prompt: in the live check of
+// 2026-11-25 (opencode 1.18.20) the TUI reopened the session but never sent
+// the prompt in 6 of 11 tries, each time the session had been made by the
+// run just before. Typing it once the TUI was ready worked every time, so
+// the runner does that (TypedPrompt).
 //
 // 2.x's TUI takes no -m, so the job's model goes in the config's model; a
 // model OpenCode does not know there falls back to the default rather than
@@ -296,14 +324,6 @@ func (OpenCode) InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, e
 	if err != nil {
 		return nil, err
 	}
-	rawPrompt := InteractivePrompt(job, env.Branch)
-	if env.Resume != "" {
-		rawPrompt = ResumePrompt(job, env.Branch)
-	}
-	prompt, _, err := initialPrompt(env.Binary, rawPrompt, env.TempDir)
-	if err != nil {
-		return nil, fmt.Errorf("opencode: %w", err)
-	}
 	args := []string{env.Workdir}
 	model := job.Model != "" && job.Model != "default"
 	switch {
@@ -318,9 +338,15 @@ func (OpenCode) InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, e
 		args = append(args, "-m", job.Model)
 	}
 	if env.Resume != "" {
+		// Resumed, the prompt is typed in by the runner (TypedPrompt).
 		args = append(args, "--session", env.Resume)
+	} else {
+		prompt, _, err := initialPrompt(env.Binary, InteractivePrompt(job, env.Branch), env.TempDir)
+		if err != nil {
+			return nil, fmt.Errorf("opencode: %w", err)
+		}
+		args = append(args, "--prompt", prompt)
 	}
-	args = append(args, "--prompt", prompt)
 	cmd := exec.Command(env.Binary, args...)
 	cmd.Dir = env.Workdir
 	cmd.Env = jobEnv(job, append(slices.Clone(terminalEnv), openCodeEnv(job, env, config)...)...)
@@ -328,6 +354,20 @@ func (OpenCode) InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, e
 		return nil, fmt.Errorf("opencode: %w", err)
 	}
 	return cmd, nil
+}
+
+// TypedPrompt is the resume prompt for a resumed TUI (see InteractiveCommand),
+// else "". As on the command line, a prompt that initialPrompt puts in the
+// task file is typed as the instruction to read that file.
+func (OpenCode) TypedPrompt(job runnerwire.Job, env RunEnv) (string, error) {
+	if env.Resume == "" {
+		return "", nil
+	}
+	prompt, _, err := initialPrompt(env.Binary, ResumePrompt(job, env.Branch), env.TempDir)
+	if err != nil {
+		return "", fmt.Errorf("opencode: %w", err)
+	}
+	return prompt, nil
 }
 
 // InteractiveCommand starts the Antigravity CLI's TUI:

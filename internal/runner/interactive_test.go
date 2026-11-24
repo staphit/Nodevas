@@ -31,6 +31,7 @@ type fakeTerm struct {
 
 	mu     sync.Mutex
 	input  bytes.Buffer
+	writes []string // each Write, as written
 	sizes  [][2]int
 	killed bool
 	// exitOn, if set before the program starts, is how many Ctrl+C presses
@@ -68,6 +69,7 @@ func (f *fakeTerm) Write(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n, err := f.input.Write(p)
+	f.writes = append(f.writes, string(p))
 	if f.exitOn > 0 && bytes.Count(f.input.Bytes(), []byte{0x03}) == f.exitOn {
 		select {
 		case f.exit <- 1:
@@ -105,6 +107,12 @@ func (f *fakeTerm) typed() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.input.String()
+}
+
+func (f *fakeTerm) written() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.writes)
 }
 
 func (f *fakeTerm) resizes() [][2]int {

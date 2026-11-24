@@ -14,6 +14,7 @@ import {
   MENU_LINES_ABOVE,
   MENU_LINES_BELOW,
   readCursorLines,
+  readScreenLines,
   terminalTheme,
 } from "./terminalKeys";
 
@@ -404,6 +405,86 @@ describe("terminalKeys and story palette", () => {
     });
     act(() => FakeWebSocket.last().serverOpen());
     act(() => FakeWebSocket.last().serverBinary("menu"));
+    expect(onScreenAsksChange).toHaveBeenLastCalledWith(true);
+  });
+
+  // OpenCode 1.18.20's update dialog, as the live check of 2026-11-25 saw it:
+  // centred mid-screen ("Update Available" on row 11) with the cursor left in
+  // the composer on row 23, outside the lines around the cursor. A message
+  // sent then went to the dialog, and Enter picked its focused button.
+  const openCodeUpdateScreen = (): string[] => {
+    const rows = Array.from({ length: 24 }, () => "");
+    rows[2] = "  # Fix the login form";
+    rows[4] = "  I looked at the form and found the validator.";
+    rows[10] = "            ┃                                               ┃";
+    rows[11] = "            ┃  Update Available                         esc ┃";
+    rows[13] = "            ┃  A new release v2.4.0 is available. Would you ┃";
+    rows[14] = "            ┃  like to update now?                          ┃";
+    rows[16] = "            ┃                          Skip      Confirm    ┃";
+    rows[21] = "  ┃ Ask anything...";
+    rows[23] = "  tab agents  ctrl+p commands";
+    return rows;
+  };
+
+  it("finds OpenCode's update dialog anywhere on the screen, not only around the cursor", () => {
+    const screen = openCodeUpdateScreen();
+    // Around the cursor alone the dialog is out of reach.
+    expect(hasScreenMenuPrompt(screen, 23)).toBe(false);
+    // With the whole screen it is found.
+    expect(hasScreenMenuPrompt(screen, 23, screen)).toBe(true);
+
+    // The other markers still count only around the cursor, whole screen or not.
+    const prose = [
+      "Permission required is what the old dialog said; you can allow or reject it.",
+      ...Array.from({ length: 14 }, () => ""),
+      "  ┃ Ask anything...",
+      "  tab agents  ctrl+p commands",
+    ];
+    expect(hasScreenMenuPrompt(prose, prose.length - 1, prose)).toBe(false);
+    // Nor do the update words make a dialog when one is missing.
+    const noButtons = openCodeUpdateScreen().map((line) => line.replace("Skip", "    "));
+    expect(hasScreenMenuPrompt(noButtons, 23, noButtons)).toBe(false);
+  });
+
+  it("reads the whole visible screen: the viewport from baseY, rows tall", () => {
+    const text = Array.from({ length: 40 }, (_, index) => `line ${index}`);
+    const screen = (baseY?: number, rows?: number) => ({
+      rows,
+      buffer: {
+        active: {
+          length: text.length,
+          baseY,
+          cursorY: 0,
+          getLine: (index: number) => ({ translateToString: () => text[index] }),
+        },
+      },
+    });
+    expect(readScreenLines(screen(10, 24))).toEqual(text.slice(10, 34));
+    // A viewport past the buffer's end stops there.
+    expect(readScreenLines(screen(30, 24))).toEqual(text.slice(30));
+    // No baseY or rows: the last rows of the buffer, or all of it.
+    expect(readScreenLines(screen(undefined, 5))).toEqual(text.slice(35));
+    expect(readScreenLines(screen())).toEqual(text);
+    expect(readScreenLines({})).toEqual([]);
+  });
+
+  it("locks the composer on OpenCode's update dialog through the live terminal", () => {
+    const onScreenAsksChange = vi.fn();
+    render(<RunTerminal run={run} onScreenAsksChange={onScreenAsksChange} />);
+    const screenText = openCodeUpdateScreen();
+    Object.assign(term(), {
+      rows: 24,
+      buffer: {
+        active: {
+          length: screenText.length,
+          baseY: 0,
+          cursorY: 23,
+          getLine: (index: number) => ({ translateToString: () => screenText[index] }),
+        },
+      },
+    });
+    act(() => FakeWebSocket.last().serverOpen());
+    act(() => FakeWebSocket.last().serverBinary("dialog"));
     expect(onScreenAsksChange).toHaveBeenLastCalledWith(true);
   });
 });

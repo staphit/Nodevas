@@ -282,11 +282,16 @@ func TestOpenCodeSessionArg(t *testing.T) {
 			if idx < 0 || idx+1 >= len(tui.Args) || tui.Args[idx+1] != sid {
 				t.Fatalf("interactive args = %q, want --session %s", tui.Args, sid)
 			}
-			pIdx := slices.Index(tui.Args, "--prompt")
-			if pIdx < 0 || pIdx+1 >= len(tui.Args) {
-				t.Fatalf("interactive args missing --prompt: %q", tui.Args)
+			// A resumed TUI may drop --prompt (live check, 2026-11-25): the
+			// runner types the prompt instead (TypedPrompter).
+			if slices.Contains(tui.Args, "--prompt") {
+				t.Fatalf("resumed interactive args = %q, want no --prompt", tui.Args)
 			}
-			wantAll(t, "opencode interactive resume prompt", tui.Args[pIdx+1], "Make the button bigger", "same worktree")
+			typed, err := OpenCode{}.TypedPrompt(job, env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantAll(t, "opencode interactive resume prompt", typed, "Make the button bigger", "same worktree")
 		})
 	}
 

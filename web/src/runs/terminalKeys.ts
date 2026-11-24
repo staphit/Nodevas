@@ -182,6 +182,8 @@ export const MENU_LINES_BELOW = 3;
 /** The part of an xterm Terminal readCursorLines reads, written out here so
  * this module stays free of the xterm package. */
 export interface CursorScreen {
+  /** The viewport's height (xterm's Terminal.rows). */
+  rows?: number;
   buffer?: {
     active?: {
       length: number;
@@ -212,6 +214,35 @@ export function readCursorLines(term: CursorScreen): { lines: string[]; cursorRo
     lines.push(line && typeof line.translateToString === "function" ? line.translateToString(true) : "");
   }
   return { lines, cursorRow: row - start };
+}
+
+/** The whole visible screen: the viewport's lines, from baseY down `rows`
+ * lines (the buffer's last `rows` lines, or all of it, when either is not
+ * known). hasScreenMenuPrompt looks for a full-screen dialog there. */
+export function readScreenLines(term: CursorScreen): string[] {
+  const active = term.buffer?.active;
+  if (!active || typeof active.getLine !== "function" || !active.length) return [];
+  const rows = typeof term.rows === "number" && term.rows > 0 ? term.rows : active.length;
+  const top =
+    typeof active.baseY === "number" ? Math.max(active.baseY, 0) : Math.max(active.length - rows, 0);
+  const end = Math.min(active.length, top + rows);
+  const lines: string[] = [];
+  for (let i = top; i < end; i += 1) {
+    const line = active.getLine(i);
+    lines.push(line && typeof line.translateToString === "function" ? line.translateToString(true) : "");
+  }
+  return lines;
+}
+
+/** OpenCode's update dialog ("Update Available … Skip  Confirm"), drawn
+ * centred over the session while the cursor stays in the composer, so it is
+ * looked for on the whole screen. Its Enter picks the focused button: in the
+ * live check of 2026-11-25 (opencode 1.18.20) a message sent then was lost to
+ * it, and Confirm would have updated the CLI. The runner turns the dialog off
+ * (OPENCODE_DISABLE_AUTOUPDATE); this is the defence behind that. */
+function hasUpdateDialog(lines: readonly string[]): boolean {
+  const joined = lines.join("\n");
+  return /\bupdate available\b/i.test(joined) && /\bskip\b/i.test(joined) && /\bconfirm\b/i.test(joined);
 }
 
 // Verified CLI trust / permission / update modal markers (smoke report §6.3).
@@ -246,9 +277,16 @@ const SINGLE_LINE_MENU_MARKERS: readonly RegExp[] = [
  * Whether the screen shows a verified CLI trust/permission/modal prompt, so
  * the composer blocks Enter instead of silently confirming a focused menu
  * option. Only the cursor line and the few lines around it are read
- * (`cursorRow`, an index into `lines`; the last line when absent).
+ * (`cursorRow`, an index into `lines`; the last line when absent), except
+ * for OpenCode's update dialog, which is looked for on the whole visible
+ * `screen` when it is given (readScreenLines).
  */
-export function hasScreenMenuPrompt(lines: readonly string[], cursorRow?: number): boolean {
+export function hasScreenMenuPrompt(
+  lines: readonly string[],
+  cursorRow?: number,
+  screen?: readonly string[],
+): boolean {
+  if (screen && hasUpdateDialog(screen)) return true;
   const row = cursorRow ?? lines.length - 1;
   const from = Math.max(0, row - MENU_LINES_ABOVE);
   const to = Math.min(lines.length - 1, row + MENU_LINES_BELOW);
@@ -266,10 +304,7 @@ export function hasScreenMenuPrompt(lines: readonly string[], cursorRow?: number
   }
 
   const joined = tail.join("\n");
-  // OpenCode update modal: "Update Available" + "Skip" + "Confirm".
-  if (/\bupdate available\b/i.test(joined) && /\bskip\b/i.test(joined) && /\bconfirm\b/i.test(joined)) {
-    return true;
-  }
+  if (hasUpdateDialog(tail)) return true;
   // Codex approval menu with Approve + Deny.
   if (/\bapprove\b/i.test(joined) && /\bdeny\b/i.test(joined)) {
     return true;

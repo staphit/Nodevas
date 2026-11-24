@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"nodevas/internal/runnerwire"
 )
@@ -152,14 +155,106 @@ func (OpenCode) Command(job runnerwire.Job, env RunEnv) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+// openCodeNoAutoupdate keeps OpenCode from updating itself. A run must never
+// update the owner's CLI, and the TUI asks about an update in a dialog
+// ("Update Available … Skip / Confirm") that takes the first message typed:
+// the live check of 2026-11-25 (opencode 1.18.20) lost a message to it, and
+// Confirm would have updated the CLI mid-run. "autoupdate": false in the
+// inline config did not stop the dialog there; this variable did.
+const openCodeNoAutoupdate = "OPENCODE_DISABLE_AUTOUPDATE=true"
+
 // openCodeEnv is what an OpenCode process gets on top of jobEnv.
 func openCodeEnv(job runnerwire.Job, env RunEnv, config string) []string {
-	extra := []string{"PWD=" + env.Workdir, openCodeConfigEnv + "=" + config}
+	extra := []string{"PWD=" + env.Workdir, openCodeConfigEnv + "=" + config, openCodeNoAutoupdate}
 	if ReadOnly(job) {
 		extra = append(extra, openCodeNoProjectConfig)
 	}
 	// The sidecar's session id, which the ACP relay's asks carry too.
 	return append(extra, runSessionEnv(env)...)
+}
+
+// openCodeSessionCount is how many recent sessions SessionListCommand asks for.
+const openCodeSessionCount = "10"
+
+// SessionListCommand lists OpenCode's recent sessions,
+//
+//	opencode session list --format json -n 10
+//
+// in the worktree with the TUI's environment, so it reads the same data
+// directory. The TUI picks its session's id itself and does not print it;
+// this is how a turn finds it (checked against opencode 1.18.20, which does
+// not start MCP servers for it).
+func (OpenCode) SessionListCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, error) {
+	if env.Binary == "" || env.Workdir == "" {
+		return nil, fmt.Errorf("opencode: binary and workdir are required")
+	}
+	config, err := openCodeConfig(env, true, ReadOnly(job))
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(env.Binary, "session", "list", "--format", "json", "-n", openCodeSessionCount)
+	cmd.Dir = env.Workdir
+	cmd.Env = jobEnv(job, openCodeEnv(job, env, config)...)
+	if err := wrapBatch(cmd); err != nil {
+		return nil, fmt.Errorf("opencode: %w", err)
+	}
+	return cmd, nil
+}
+
+// openCodeSession is one entry of `opencode session list --format json`;
+// created and updated are Unix milliseconds.
+type openCodeSession struct {
+	ID        string `json:"id"`
+	Directory string `json:"directory"`
+	Created   int64  `json:"created"`
+	Updated   int64  `json:"updated"`
+}
+
+// FindSession picks, out of SessionListCommand's output, the most recently
+// updated session whose directory is workdir and that was created or updated
+// at or after start. The directories are compared as real paths: OpenCode
+// records /private/tmp/… for a worktree under /tmp on macOS.
+func (OpenCode) FindSession(out []byte, workdir string, start time.Time) string {
+	// Anything printed before the JSON (a log line) is skipped.
+	if i := bytes.IndexByte(out, '['); i > 0 {
+		out = out[i:]
+	}
+	var sessions []openCodeSession
+	if json.Unmarshal(out, &sessions) != nil {
+		return ""
+	}
+	dir := realPath(workdir)
+	since := start.UnixMilli()
+	best, bestAt := "", int64(-1)
+	for _, s := range sessions {
+		if !runnerwire.ValidSessionID(s.ID) || s.Directory == "" || !samePath(realPath(s.Directory), dir) {
+			continue
+		}
+		if s.Created < since && s.Updated < since {
+			continue
+		}
+		if at := max(s.Created, s.Updated); at > bestAt {
+			best, bestAt = s.ID, at
+		}
+	}
+	return best
+}
+
+// realPath is path cleaned, with its symlinks resolved where it exists.
+func realPath(path string) string {
+	path = filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
+}
+
+// samePath compares two real paths, without regard to case on Windows.
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // openCodeConfig is the run's OPENCODE_CONFIG_CONTENT. interactive turns each
