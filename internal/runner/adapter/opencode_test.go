@@ -3,10 +3,13 @@ package adapter
 import (
 	"encoding/json"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"nodevas/internal/runnerwire"
 )
@@ -376,5 +379,157 @@ func TestOpenCode2InteractiveCommand(t *testing.T) {
 	// The TUI takes no -m; someone at the terminal is asked about execute.
 	if config.Model != "opencode/big-pickle" || config.Permission["execute"] != "ask" {
 		t.Errorf("config = %s", raw)
+	}
+}
+
+// OpenCode's TUI drew an "Update Available … Skip / Confirm" dialog over the
+// session in the 2026-11-25 live check (opencode 1.18.20): the first message
+// typed went to it, and Confirm would have updated the owner's CLI mid-run.
+// "autoupdate": false in the inline config did not stop it; the environment
+// variable did. Every OpenCode the runner starts gets it.
+func TestOpenCodeNeverUpdatesItself(t *testing.T) {
+	env := interactiveEnv(t, "/usr/local/bin/opencode")
+	job := interactiveJob()
+	job.Agent, job.Model = "opencode", "default"
+	headless, err := OpenCode{}.Command(job, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tui, err := OpenCode{}.InteractiveCommand(job, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := OpenCode{}.SessionListCommand(job, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.Resume = "ses_e13c08caaffeYxlkzwRKoxGAne"
+	resumed, err := OpenCode{}.InteractiveCommand(job, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, cmd := range map[string]*exec.Cmd{"headless": headless, "interactive": tui, "resumed": resumed, "session list": list} {
+		if v, ok := envValue(cmd.Env, "OPENCODE_DISABLE_AUTOUPDATE"); !ok || v != "true" || countEnv(cmd.Env, "OPENCODE_DISABLE_AUTOUPDATE") != 1 {
+			t.Errorf("%s: OPENCODE_DISABLE_AUTOUPDATE = %q (set %t)", name, v, ok)
+		}
+	}
+}
+
+// A resumed TUI dropped --prompt in the live check (6 of 11 tries): the
+// session reopened and the prompt was never sent. Resumed, the prompt is
+// left off the command line for the runner to type once the TUI is ready.
+func TestOpenCodeResumedTUITypesItsPrompt(t *testing.T) {
+	env := interactiveEnv(t, "/usr/local/bin/opencode")
+	job := interactiveJob()
+	job.Agent, job.Model = "opencode", "opencode/big-pickle"
+
+	fresh, err := OpenCode{}.TypedPrompt(job, env)
+	if err != nil || fresh != "" {
+		t.Fatalf("new session: typed prompt %q, %v; want none (it goes in --prompt)", fresh, err)
+	}
+
+	env.Resume = "ses_e13c08caaffeYxlkzwRKoxGAne"
+	cmd, err := OpenCode{}.InteractiveCommand(job, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{env.Workdir, "-m", "opencode/big-pickle", "--session", env.Resume}
+	if !slices.Equal(cmd.Args[1:], want) {
+		t.Fatalf("resumed args = %q, want %q", cmd.Args[1:], want)
+	}
+	typed, err := OpenCode{}.TypedPrompt(job, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if typed != ResumePrompt(job, env.Branch) {
+		t.Fatalf("typed prompt = %q, want the resume prompt", typed)
+	}
+}
+
+func TestOpenCodeSessionListCommand(t *testing.T) {
+	env := interactiveEnv(t, "/usr/local/bin/opencode")
+	job := interactiveJob()
+	job.Agent = "opencode"
+	cmd, err := OpenCode{}.SessionListCommand(job, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"session", "list", "--format", "json", "-n", "10"}; !slices.Equal(cmd.Args[1:], want) {
+		t.Fatalf("args = %q", cmd.Args)
+	}
+	if cmd.Dir != env.Workdir {
+		t.Errorf("dir = %q", cmd.Dir)
+	}
+	// The TUI's environment: the same data dir, config and project directory.
+	if pwd, _ := envValue(cmd.Env, "PWD"); pwd != env.Workdir {
+		t.Errorf("PWD = %q", pwd)
+	}
+	if _, ok := envValue(cmd.Env, openCodeConfigEnv); !ok {
+		t.Errorf("no %s", openCodeConfigEnv)
+	}
+	env.Binary = ""
+	if _, err := (OpenCode{}).SessionListCommand(job, env); err == nil {
+		t.Error("no binary: no error")
+	}
+}
+
+// FindSession reads `opencode session list --format json` (opencode 1.18.20):
+// the newest session in the worktree, created or updated since the TUI
+// started. The worktree may be named through a symlink (macOS /tmp is
+// /private/tmp) that OpenCode resolved.
+func TestOpenCodeFindSession(t *testing.T) {
+	real := t.TempDir()
+	other := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	start := time.UnixMilli(1_794_964_940_000)
+	at := func(d time.Duration) int64 { return start.Add(d).UnixMilli() }
+	entry := func(id, dir string, created, updated int64) map[string]any {
+		return map[string]any{"id": id, "title": "t", "created": created, "updated": updated,
+			"projectId": "global", "directory": dir}
+	}
+	list := func(entries ...map[string]any) []byte {
+		raw, err := json.MarshalIndent(entries, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	out := list(
+		entry("ses_other", other, at(5*time.Second), at(9*time.Second)),
+		entry("ses_new", real, at(2*time.Second), at(8*time.Second)),
+		entry("ses_older", real, at(time.Second), at(3*time.Second)),
+		entry("ses_before", real, at(-time.Hour), at(-time.Minute)),
+	)
+	for _, workdir := range []string{real, link, real + string(filepath.Separator)} {
+		if got := (OpenCode{}).FindSession(out, workdir, start); got != "ses_new" {
+			t.Errorf("FindSession(%q) = %q, want ses_new", workdir, got)
+		}
+	}
+	// An earlier session the person went back to (updated since the start).
+	if got := (OpenCode{}).FindSession(list(entry("ses_back", real, at(-time.Hour), at(time.Second))), real, start); got != "ses_back" {
+		t.Errorf("reopened session = %q", got)
+	}
+	// Created exactly at the start counts.
+	if got := (OpenCode{}).FindSession(list(entry("ses_edge", real, at(0), at(0))), real, start); got != "ses_edge" {
+		t.Errorf("session at the start = %q", got)
+	}
+	for name, raw := range map[string][]byte{
+		"only older sessions":  list(entry("ses_before", real, at(-time.Hour), at(-time.Minute))),
+		"another directory":    list(entry("ses_other", other, at(time.Second), at(time.Second))),
+		"an id not to pass on": list(entry("--bad id", real, at(time.Second), at(time.Second))),
+		"not JSON":             []byte("Error: no project\n"),
+		"empty":                nil,
+	} {
+		if got := (OpenCode{}).FindSession(raw, real, start); got != "" {
+			t.Errorf("%s: FindSession = %q, want none", name, got)
+		}
+	}
+	// A log line before the JSON is skipped.
+	noisy := append([]byte("INFO migrating\n"), list(entry("ses_new", real, at(time.Second), at(time.Second)))...)
+	if got := (OpenCode{}).FindSession(noisy, real, start); got != "ses_new" {
+		t.Errorf("after a log line: %q", got)
 	}
 }

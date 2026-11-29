@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"nodevas/internal/runnerwire"
 )
@@ -111,11 +114,16 @@ const openCodeToolTimeoutMs = 900_000
 
 func (OpenCode) Kind() string { return "opencode" }
 
+func (OpenCode) SupportsResume(interactive bool) bool { return true }
+
 func (OpenCode) NewParser() Parser { return &openCodeParser{} }
 
 func (OpenCode) Command(job runnerwire.Job, env RunEnv) (*exec.Cmd, error) {
 	if env.Binary == "" || env.Workdir == "" {
 		return nil, fmt.Errorf("opencode: binary and workdir are required")
+	}
+	if err := validateSessionID("opencode", "resume session id", env.Resume); err != nil {
+		return nil, err
 	}
 	config, err := openCodeConfig(env, false, ReadOnly(job))
 	if err != nil {
@@ -125,12 +133,19 @@ func (OpenCode) Command(job runnerwire.Job, env RunEnv) (*exec.Cmd, error) {
 	if openCode2(env) {
 		args = []string{"run", "--standalone", "--format", "json"}
 	}
+	if env.Resume != "" {
+		args = append(args, "--session", env.Resume)
+	}
 	if job.Model != "" && job.Model != "default" {
 		args = append(args, "-m", job.Model)
 	}
 	cmd := exec.Command(env.Binary, args...)
 	cmd.Dir = env.Workdir
-	cmd.Stdin = strings.NewReader(Prompt(job, env.Branch))
+	prompt := Prompt(job, env.Branch)
+	if env.Resume != "" {
+		prompt = ResumePrompt(job, env.Branch)
+	}
+	cmd.Stdin = strings.NewReader(prompt)
 	cmd.Env = jobEnv(job, openCodeEnv(job, env, config)...)
 	// npm installs opencode on Windows as a .cmd shim; nothing here needs
 	// quoting (the config is in the environment, the prompt on stdin).
@@ -140,14 +155,106 @@ func (OpenCode) Command(job runnerwire.Job, env RunEnv) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+// openCodeNoAutoupdate keeps OpenCode from updating itself. A run must never
+// update the owner's CLI, and the TUI asks about an update in a dialog
+// ("Update Available … Skip / Confirm") that takes the first message typed:
+// the live check of 2026-11-25 (opencode 1.18.20) lost a message to it, and
+// Confirm would have updated the CLI mid-run. "autoupdate": false in the
+// inline config did not stop the dialog there; this variable did.
+const openCodeNoAutoupdate = "OPENCODE_DISABLE_AUTOUPDATE=true"
+
 // openCodeEnv is what an OpenCode process gets on top of jobEnv.
 func openCodeEnv(job runnerwire.Job, env RunEnv, config string) []string {
-	extra := []string{"PWD=" + env.Workdir, openCodeConfigEnv + "=" + config}
+	extra := []string{"PWD=" + env.Workdir, openCodeConfigEnv + "=" + config, openCodeNoAutoupdate}
 	if ReadOnly(job) {
 		extra = append(extra, openCodeNoProjectConfig)
 	}
 	// The sidecar's session id, which the ACP relay's asks carry too.
 	return append(extra, runSessionEnv(env)...)
+}
+
+// openCodeSessionCount is how many recent sessions SessionListCommand asks for.
+const openCodeSessionCount = "10"
+
+// SessionListCommand lists OpenCode's recent sessions,
+//
+//	opencode session list --format json -n 10
+//
+// in the worktree with the TUI's environment, so it reads the same data
+// directory. The TUI picks its session's id itself and does not print it;
+// this is how a turn finds it (checked against opencode 1.18.20, which does
+// not start MCP servers for it).
+func (OpenCode) SessionListCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, error) {
+	if env.Binary == "" || env.Workdir == "" {
+		return nil, fmt.Errorf("opencode: binary and workdir are required")
+	}
+	config, err := openCodeConfig(env, true, ReadOnly(job))
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(env.Binary, "session", "list", "--format", "json", "-n", openCodeSessionCount)
+	cmd.Dir = env.Workdir
+	cmd.Env = jobEnv(job, openCodeEnv(job, env, config)...)
+	if err := wrapBatch(cmd); err != nil {
+		return nil, fmt.Errorf("opencode: %w", err)
+	}
+	return cmd, nil
+}
+
+// openCodeSession is one entry of `opencode session list --format json`;
+// created and updated are Unix milliseconds.
+type openCodeSession struct {
+	ID        string `json:"id"`
+	Directory string `json:"directory"`
+	Created   int64  `json:"created"`
+	Updated   int64  `json:"updated"`
+}
+
+// FindSession picks, out of SessionListCommand's output, the most recently
+// updated session whose directory is workdir and that was created or updated
+// at or after start. The directories are compared as real paths: OpenCode
+// records /private/tmp/… for a worktree under /tmp on macOS.
+func (OpenCode) FindSession(out []byte, workdir string, start time.Time) string {
+	// Anything printed before the JSON (a log line) is skipped.
+	if i := bytes.IndexByte(out, '['); i > 0 {
+		out = out[i:]
+	}
+	var sessions []openCodeSession
+	if json.Unmarshal(out, &sessions) != nil {
+		return ""
+	}
+	dir := realPath(workdir)
+	since := start.UnixMilli()
+	best, bestAt := "", int64(-1)
+	for _, s := range sessions {
+		if !runnerwire.ValidSessionID(s.ID) || s.Directory == "" || !samePath(realPath(s.Directory), dir) {
+			continue
+		}
+		if s.Created < since && s.Updated < since {
+			continue
+		}
+		if at := max(s.Created, s.Updated); at > bestAt {
+			best, bestAt = s.ID, at
+		}
+	}
+	return best
+}
+
+// realPath is path cleaned, with its symlinks resolved where it exists.
+func realPath(path string) string {
+	path = filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
+}
+
+// samePath compares two real paths, without regard to case on Windows.
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // openCodeConfig is the run's OPENCODE_CONFIG_CONTENT. interactive turns each
@@ -254,6 +361,8 @@ func openCodeConfig(env RunEnv, interactive, readOnly bool) (string, error) {
 type openCodeParser struct {
 	outcome Outcome
 	started bool
+	// session is the validated sessionID reported in the stream.
+	session string
 	// lastText is the latest assistant text: the run's summary.
 	lastText string
 	// lastError is the latest error line; a later finished turn clears it.
@@ -261,6 +370,8 @@ type openCodeParser struct {
 	usage     runnerwire.Usage
 	sawUsage  bool
 }
+
+func (p *openCodeParser) Session() string { return p.session }
 
 type openCodeLine struct {
 	Type      string          `json:"type"`
@@ -326,6 +437,9 @@ func (p *openCodeParser) Parse(line []byte) []runnerwire.RunEvent {
 	var events []runnerwire.RunEvent
 	if !p.started && msg.SessionID != "" {
 		p.started = true
+		if id := strings.TrimSpace(msg.SessionID); runnerwire.ValidSessionID(id) {
+			p.session = id
+		}
 		events = append(events, runnerwire.RunEvent{Type: runnerwire.EventLog,
 			Text: "opencode session started " + msg.SessionID})
 	}

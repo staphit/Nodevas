@@ -57,7 +57,7 @@ func openCodeMCPServers(ctx context.Context, bin, dir string, readOnly, withNode
 	}
 	cmd := exec.CommandContext(ctx, bin, "debug", "config")
 	cmd.Dir = dir
-	cmd.Env = append(childEnv(), "PWD="+dir)
+	cmd.Env = append(childEnv(), "PWD="+dir, openCodeNoAutoupdate)
 	if readOnly {
 		cmd.Env = append(cmd.Env, openCodeNoProjectConfig)
 	}

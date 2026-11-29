@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"nodevas/internal/runnerwire"
 )
@@ -24,6 +25,27 @@ type Interactive interface {
 	// runner starts it attached to a pseudo-terminal, so Stdin, Stdout and
 	// Stderr are left unset. It may write files into env.TempDir.
 	InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, error)
+}
+
+// TypedPrompter is an Interactive adapter that, for some starts, leaves the
+// prompt off the command line: the runner types it into the TUI once the TUI
+// is ready (its first output, then a quiet spell), as a person would.
+type TypedPrompter interface {
+	// TypedPrompt is the text to type, or "" when the command line carries
+	// the prompt. It takes the RunEnv InteractiveCommand got, after that.
+	TypedPrompt(job runnerwire.Job, env RunEnv) (string, error)
+}
+
+// SessionFinder is an Interactive adapter whose TUI picks its own session
+// id, which the runner asks the CLI for once the TUI has exited, so that a
+// follow-up can resume the session.
+type SessionFinder interface {
+	// SessionListCommand lists the CLI's recent sessions, run in the
+	// worktree with the TUI's environment (the same data directory).
+	SessionListCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, error)
+	// FindSession picks out of that command's output the session the TUI
+	// in workdir used, the TUI having started at start; "" when none.
+	FindSession(out []byte, workdir string, start time.Time) string
 }
 
 // maxPromptArg is the longest initial prompt passed as an argument; a longer
@@ -49,11 +71,20 @@ func InteractivePrompt(job runnerwire.Job, branch string) string {
 	fmt.Fprintf(&b, ", in a dedicated git worktree on branch %s. The person who dispatched this run "+
 		"may be watching this terminal and may type to you.\n\n", branch)
 	b.WriteString("Rules for this run:\n")
-	fmt.Fprintf(&b, "1. First call the nodevas MCP tool claim_task with id %q, then read the task with get_node.\n", job.NodeID)
+	if job.Coordinated {
+		b.WriteString(coordinatedReadRule(job.NodeID, false))
+	} else {
+		fmt.Fprintf(&b, "1. First call the nodevas MCP tool claim_task with id %q, then read the task with get_node.\n", job.NodeID)
+	}
 	b.WriteString("2. Work only inside this worktree (the current directory). Do not touch other checkouts.\n")
 	b.WriteString("3. Do not push, and do not open pull requests: the runner handles that after the session ends.\n")
-	b.WriteString("4. When you are done, report the outcome with set_node_status and say so; " +
-		"the session ends when the person quits it.\n\n")
+	if job.Coordinated {
+		b.WriteString("4. When you are done, finish with a short summary and say so; " +
+			"the person updates the board, and the session ends when the person quits it.\n\n")
+	} else {
+		b.WriteString("4. When you are done, report the outcome with set_node_status and say so; " +
+			"the session ends when the person quits it.\n\n")
+	}
 	b.WriteString("The task:\n\n")
 	b.WriteString(job.Prompt)
 	b.WriteString("\n")
@@ -81,21 +112,32 @@ func initialPrompt(binary, prompt, tempDir string) (arg string, inFile bool, err
 
 // InteractiveCommand starts Claude Code's TUI:
 //
-//	claude <prompt> --permission-mode <mode> --mcp-config <file> --strict-mcp-config
-//	       [--model <id>] [--add-dir <temp dir>] --allowedTools <tool>...
+//	claude [--resume <id> | --session-id <uuid>] <prompt> --permission-mode <mode>
+//	       --mcp-config <file> --strict-mcp-config [--model <id>]
+//	       [--add-dir <temp dir>] --allowedTools <tool>...
 //
 // `claude [prompt]` starts an interactive session with an initial prompt
 // (Claude Code 2.1.299's --help: "starts an interactive session by default").
-// The prompt goes first because --allowedTools is variadic.
+// The prompt goes before --allowedTools because --allowedTools is variadic.
 func (Claude) InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, error) {
 	if env.Binary == "" || env.Workdir == "" || env.TempDir == "" {
 		return nil, fmt.Errorf("claude: binary, workdir and temp dir are required")
+	}
+	if err := validateSessionID("claude", "resume session id", env.Resume); err != nil {
+		return nil, err
+	}
+	if err := validateSessionID("claude", "session id", env.SessionID); err != nil {
+		return nil, err
 	}
 	mcpPath, err := writeMCPConfig(env)
 	if err != nil {
 		return nil, err
 	}
-	prompt, inFile, err := initialPrompt(env.Binary, InteractivePrompt(job, env.Branch), env.TempDir)
+	rawPrompt := InteractivePrompt(job, env.Branch)
+	if env.Resume != "" {
+		rawPrompt = ResumePrompt(job, env.Branch)
+	}
+	prompt, inFile, err := initialPrompt(env.Binary, rawPrompt, env.TempDir)
 	if err != nil {
 		return nil, fmt.Errorf("claude: %w", err)
 	}
@@ -103,12 +145,19 @@ func (Claude) InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, err
 	if mode == "" {
 		mode = DefaultClaudePermissionMode
 	}
-	args := []string{
+	var args []string
+	switch {
+	case env.Resume != "":
+		args = append(args, "--resume", env.Resume)
+	case env.SessionID != "":
+		args = append(args, "--session-id", env.SessionID)
+	}
+	args = append(args,
 		prompt,
 		"--permission-mode", mode,
 		"--mcp-config", mcpPath,
 		"--strict-mcp-config",
-	}
+	)
 	if job.Model != "" && job.Model != "default" {
 		args = append(args, "--model", job.Model)
 	}
@@ -244,8 +293,8 @@ var terminalEnv = []string{"TERM=xterm-256color", "COLORTERM=truecolor"}
 
 // InteractiveCommand starts the OpenCode TUI:
 //
-//	opencode <worktree> [-m <provider/model>] --prompt <prompt>    (1.x)
-//	opencode <worktree> --standalone --prompt <prompt>            (2.x)
+//	opencode <worktree> [-m <provider/model>] (--prompt <prompt> | --session <id>)   (1.x)
+//	opencode <worktree> --standalone (--prompt <prompt> | --session <id>)           (2.x)
 //
 // with OPENCODE_CONFIG_CONTENT as for a headless run, except that what a
 // headless run denies is asked about: someone is at the terminal. Checked
@@ -253,6 +302,12 @@ var terminalEnv = []string{"TERM=xterm-256color", "COLORTERM=truecolor"}
 // the TUI; --prompt: prompt to use). npm installs opencode as a .cmd shim on
 // Windows, so a prompt cmd.exe cannot pass on goes in the task file; reading
 // it, outside the worktree, is one of the things OpenCode asks about.
+//
+// A resumed session (--session <id>) gets no --prompt: in the live check of
+// 2026-11-25 (opencode 1.18.20) the TUI reopened the session but never sent
+// the prompt in 6 of 11 tries, each time the session had been made by the
+// run just before. Typing it once the TUI was ready worked every time, so
+// the runner does that (TypedPrompt).
 //
 // 2.x's TUI takes no -m, so the job's model goes in the config's model; a
 // model OpenCode does not know there falls back to the default rather than
@@ -262,13 +317,12 @@ func (OpenCode) InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, e
 	if env.Binary == "" || env.Workdir == "" {
 		return nil, fmt.Errorf("opencode: binary and workdir are required")
 	}
+	if err := validateSessionID("opencode", "resume session id", env.Resume); err != nil {
+		return nil, err
+	}
 	config, err := openCodeConfig(env, true, ReadOnly(job))
 	if err != nil {
 		return nil, err
-	}
-	prompt, _, err := initialPrompt(env.Binary, InteractivePrompt(job, env.Branch), env.TempDir)
-	if err != nil {
-		return nil, fmt.Errorf("opencode: %w", err)
 	}
 	args := []string{env.Workdir}
 	model := job.Model != "" && job.Model != "default"
@@ -283,7 +337,16 @@ func (OpenCode) InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, e
 	case model:
 		args = append(args, "-m", job.Model)
 	}
-	args = append(args, "--prompt", prompt)
+	if env.Resume != "" {
+		// Resumed, the prompt is typed in by the runner (TypedPrompt).
+		args = append(args, "--session", env.Resume)
+	} else {
+		prompt, _, err := initialPrompt(env.Binary, InteractivePrompt(job, env.Branch), env.TempDir)
+		if err != nil {
+			return nil, fmt.Errorf("opencode: %w", err)
+		}
+		args = append(args, "--prompt", prompt)
+	}
 	cmd := exec.Command(env.Binary, args...)
 	cmd.Dir = env.Workdir
 	cmd.Env = jobEnv(job, append(slices.Clone(terminalEnv), openCodeEnv(job, env, config)...)...)
@@ -291,6 +354,20 @@ func (OpenCode) InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd, e
 		return nil, fmt.Errorf("opencode: %w", err)
 	}
 	return cmd, nil
+}
+
+// TypedPrompt is the resume prompt for a resumed TUI (see InteractiveCommand),
+// else "". As on the command line, a prompt that initialPrompt puts in the
+// task file is typed as the instruction to read that file.
+func (OpenCode) TypedPrompt(job runnerwire.Job, env RunEnv) (string, error) {
+	if env.Resume == "" {
+		return "", nil
+	}
+	prompt, _, err := initialPrompt(env.Binary, ResumePrompt(job, env.Branch), env.TempDir)
+	if err != nil {
+		return "", fmt.Errorf("opencode: %w", err)
+	}
+	return prompt, nil
 }
 
 // InteractiveCommand starts the Antigravity CLI's TUI:
@@ -306,6 +383,9 @@ func (Antigravity) InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd
 	if env.Binary == "" || env.Workdir == "" || env.TempDir == "" {
 		return nil, fmt.Errorf("antigravity: binary, workdir and temp dir are required")
 	}
+	if err := validateSessionID("antigravity", "resume session id", env.Resume); err != nil {
+		return nil, err
+	}
 	// Someone is at the terminal to answer agy's prompts: no gate.
 	root, _, err := writeAntigravityRoot(env, false, false, false)
 	if err != nil {
@@ -315,13 +395,20 @@ func (Antigravity) InteractiveCommand(job runnerwire.Job, env RunEnv) (*exec.Cmd
 	if err != nil {
 		return nil, err
 	}
-	prompt, inFile, err := initialPrompt(env.Binary, InteractivePrompt(job, env.Branch), env.TempDir)
+	rawPrompt := InteractivePrompt(job, env.Branch)
+	if env.Resume != "" {
+		rawPrompt = ResumePrompt(job, env.Branch)
+	}
+	prompt, inFile, err := initialPrompt(env.Binary, rawPrompt, env.TempDir)
 	if err != nil {
 		return nil, fmt.Errorf("antigravity: %w", err)
 	}
 	args := append([]string{"-i=" + prompt}, modeArgs...)
 	if job.Model != "" && job.Model != "default" {
 		args = append(args, "--model="+job.Model)
+	}
+	if env.Resume != "" {
+		args = append(args, "--conversation="+env.Resume)
 	}
 	args = append(args, "--add-dir="+root)
 	if inFile {
