@@ -38,6 +38,9 @@ test("a file takes the strictest rule that matches it", () => {
   // The built-in names win over every low rule.
   assert.equal(classifyFile(".github/review-chain/README.md", policy).tier, "human");
   assert.equal(classifyFile("CLAUDE.md", policy).tier, "human");
+  // Other spellings of an agent's instructions are not documentation either.
+  assert.equal(classifyFile("CLAUDE.local.md", policy).tier, "human");
+  assert.equal(classifyFile("sub/AGENTS.override.md", policy).tier, "human");
   assert.equal(classifyFile("go.mod", policy).tier, "human");
 });
 
@@ -87,6 +90,31 @@ test("removing or renaming a test needs a person; removing a doc does not", () =
   const renamed = run([file("internal/b_test.go", { status: "renamed", previousPath: "internal/a_test.go" })]);
   assert.equal(renamed.tier, "standard");
   assert.equal(run([file("docs/old.md", { status: "removed" })]).tier, "low");
+});
+
+test("a test cannot leave by being renamed into a rule that lets files go", () => {
+  // Both rules are low risk, and only docs may lose a file unasked.
+  const moved = run([file("docs/node.md", { status: "renamed", previousPath: "internal/engine/node_test.go" })]);
+  assert.equal(moved.tier, "standard");
+  assert.equal(moved.autoEligible, false);
+  assert.match(moved.reasons[0], /removes or renames 1 file: internal\/engine\/node_test\.go/);
+  assert.deepEqual(moved.groups.map((g) => [g.name, g.guarded]), [["docs", 1]]);
+  // A doc that only changes its name is still nobody's business.
+  assert.equal(run([file("docs/new.md", { status: "renamed", previousPath: "docs/old.md" })]).tier, "low");
+});
+
+test("removing a test holds back a small ordinary change too", () => {
+  const p = parsePolicy(JSON.stringify({ ...raw, limits: { ...raw.limits, standardAutoMaxLines: 50 } }));
+  const mixed = run([file("internal/engine/node.go"), file("internal/engine/node_test.go", { status: "removed" })], owner, p);
+  assert.equal(mixed.tier, "standard");
+  assert.equal(mixed.autoEligible, false);
+  assert.ok(mixed.reasons.some((r) => /removes or renames 1 file/.test(r)));
+  // Without the removal the same change needs nobody, and removing ordinary code is an ordinary change.
+  assert.equal(run([file("internal/engine/node.go"), file("internal/engine/node_test.go")], owner, p).autoEligible, true);
+  assert.equal(run([file("internal/engine/old.go", { status: "removed" })], owner, p).autoEligible, true);
+  // A guarded folder's own reasons are not crowded out by it.
+  const guardedToo = run([file("internal/auth/login.go"), file("internal/engine/node_test.go", { status: "removed" })], owner, p);
+  assert.deepEqual([guardedToo.tier, guardedToo.reasons.length], ["human", 1]);
 });
 
 test("only an owner's own branch can skip a person", () => {

@@ -33,11 +33,11 @@ Three commit statuses carry the state, each bound to one commit, so a push start
 
 The first rule that matches a file decides, and the riskiest file decides for the pull request.
 
-1. **human**: a sensitive name anywhere (`.github/`, `.claude/`, scripts, Dockerfiles, lockfiles, test-runner configs: the same list the product's autopilot holds merges for, `internal/runs/sensitive.go`), then the `human` groups of `policy.json`.
+1. **human**: a sensitive name anywhere (`.github/`, `.claude/`, scripts, Dockerfiles, lockfiles, test-runner configs: the same list the product's autopilot holds merges for, `internal/runs/sensitive.go`, plus other spellings of an agent's instruction file such as `CLAUDE.local.md`), then the `human` groups of `policy.json`.
 2. **low**: the `low` groups of `policy.json`.
 3. **standard**: everything else.
 
-A low-risk change still goes to the owner when it removes or renames a file (unless its group is `deletable`), or is over `limits.lowMaxLines` / `limits.lowMaxFiles`. A pull request from a fork, or by someone who is not in `owners`, is always human. `limits.standardAutoMaxLines` (0 = off) would let small ordinary changes through on an AI review alone.
+A low-risk change still goes to the owner when it removes or renames a file (unless the group it leaves and the group it lands in are both `deletable`), or is over `limits.lowMaxLines` / `limits.lowMaxFiles`. A pull request from a fork, or by someone who is not in `owners`, is always human. `limits.standardAutoMaxLines` (0 = off) would let small ordinary changes through on an AI review alone.
 
 The AI review can raise the risk (`"risk": "higher"` fails the review) and can hold a change back. It can never lower the risk or approve.
 
@@ -99,6 +99,8 @@ Each layer has to build and pass on the layers below it, so a test that cannot p
 4. In the repository's ruleset for the default branch, require a pull request and the status check `review-chain/gate`, with GitHub Actions as its expected source so that no other account's status can stand in for it. Without that, the gate informs and `prbot sweep` obeys it, but a direct push or the Merge button does not. Add the rule only after step 1: before the workflow is on the default branch nothing reports the status, and the pull request that brings it could never merge.
 
 To stop it: set `mode` back to `observe`, or disable the workflow.
+
+If a `policy.json` that does not load reaches the default branch, the gate is red on every pull request, the one that fixes it included. CI fails on such a file (the chain's tests load it), so do not merge a rules change on a red CI. To recover: take the required check out of the ruleset, merge the fix, and put it back.
 
 ## What it trusts, and what it does not
 

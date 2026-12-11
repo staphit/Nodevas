@@ -26,6 +26,9 @@ test("CI, scripts, manifests, agent config and test-runner files are sensitive",
     "web/playwright.config.ts",
     "CLAUDE.md",
     "sub/AGENTS.md",
+    "CLAUDE.local.md",
+    "sub/AGENTS.override.md",
+    "Gemini.Local.MD",
     ".codex/config.toml",
     "web/.env.local",
     "requirements-dev.txt",
@@ -72,4 +75,10 @@ test("the names are the ones internal/runs/sensitive.go lists", { skip: !existsS
   assert.deepEqual([...sensitiveDirs].sort(), strings(block("sensitiveDirs", "[]string{", "}")).sort());
   assert.deepEqual([...sensitiveFiles].sort(), strings(block("sensitiveFiles", "map[string]bool{", "}")).sort());
   assert.deepEqual([...testRunnerConfigs].sort(), strings(block("testRunnerConfigs", "[]string{", "}")).sort());
+});
+
+test("a document that only mentions an agent in its name is a document", () => {
+  for (const p of ["docs/claude-usage.md", "docs/agents-guide.md", "claudette.md", "docs/gemini_notes.md", "claude.local.txt"]) {
+    assert.ok(!sensitivePath(p), `${p} should not be sensitive`);
+  }
 });

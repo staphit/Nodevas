@@ -5,6 +5,7 @@
 // This is the product's own rule (internal/runs/sensitive.go, which the
 // autopilot's merge hold and the staged pipeline's diff guard use), kept
 // here name for name: test/sensitive.test.mjs fails when the two drift.
+// agentInstructionFile, below, is the one thing this file adds to it.
 
 export const sensitiveDirs = [
   ".github", ".gitlab", ".circleci", ".buildkite", ".husky", ".devcontainer",
@@ -48,6 +49,12 @@ export const testRunnerConfigs = [
   "karma.conf.", ".mocharc", "phpunit.xml",
 ];
 
+// The chain's own addition, on top of the product's list: other spellings of
+// an agent's instruction file (CLAUDE.local.md, AGENTS.override.md). They end
+// in .md, so a docs rule would let them through as documentation, and an
+// agent could then rewrite its own instructions with nobody reading them.
+export const agentInstructionFile = /^(claude|agents|gemini)(\.[a-z0-9_-]+)*\.md$/;
+
 const files = new Set(sensitiveFiles);
 
 /** POSIX path.Clean, for a relative path. */
@@ -71,6 +78,7 @@ export function sensitivePath(p) {
   if (parts.some((dir) => sensitiveDirs.includes(dir))) return true;
   const base = parts.at(-1);
   if (files.has(base)) return true;
+  if (agentInstructionFile.test(base)) return true;
   if (base === ".env" || base.startsWith(".env.") || base === ".envrc") return true;
   if (base.startsWith(".git")) return true;
   if (

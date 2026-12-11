@@ -22,15 +22,22 @@ export function splitPlan(classification, policy) {
     .map((group) => {
       // A low-risk layer over the size limit is still low risk: it only has to be cut again.
       const parts = group.tier === "low" ? Math.max(Math.ceil(group.lines / Math.max(lowMaxLines, 1)), Math.ceil(group.files / Math.max(lowMaxFiles, 1)), 1) : 1;
+      const guarded = group.guarded ?? 0;
       return {
         tier: group.tier,
         name: group.name,
         files: group.files,
         lines: group.lines,
         paths: group.paths,
-        needsOwner: group.tier !== "low",
+        // The gate sends a low-risk change to the owner when it removes or renames a file its rule keeps.
+        needsOwner: group.tier !== "low" || guarded > 0,
         parts,
-        note: parts > 1 ? `cut it into about ${n(parts)} layers: one pull request skips a person only up to ${n(lowMaxLines)} lines and ${n(lowMaxFiles)} files` : "",
+        note: [
+          guarded > 0 && group.tier === "low" ? `removes or renames ${n(guarded)} ${guarded === 1 ? "file" : "files"} its rule keeps, so the owner reads it` : "",
+          parts > 1 ? `cut it into about ${n(parts)} layers: one pull request skips a person only up to ${n(lowMaxLines)} lines and ${n(lowMaxFiles)} files` : "",
+        ]
+          .filter(Boolean)
+          .join("; "),
       };
     })
     // What needs nobody goes to the bottom, where it can merge at once.

@@ -2,8 +2,8 @@
 // prbot: the review chain's bot, and one command for the agent CLIs on this
 // machine. Run it inside a checkout of the repository it should work on.
 
-import { realpathSync } from "node:fs";
-import { chmod, cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
+import { chmod, cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -225,9 +225,18 @@ const commands = {
     const bin = resolve(flags.bin ?? join(homedir(), ".local", "bin"));
     const source = resolve(here, "..");
     if (dir === source) throw new Error("that is the folder this copy runs from");
-    await rm(dir, { recursive: true, force: true });
+    // Only an empty folder or an earlier install is written to, and only the
+    // bot's own parts are replaced: a mistyped --dir must not cost anybody their files.
+    const parts = ["lib", "bot", "ci.mjs"];
+    const there = await readdir(dir).catch(() => []);
+    if (there.length > 0 && !existsSync(join(dir, "bot", "prbot.mjs"))) {
+      throw new Error(`${dir} holds other files and is not a prbot install: name an empty folder`);
+    }
     await mkdir(dir, { recursive: true });
-    for (const part of ["lib", "bot", "ci.mjs"]) await cp(join(source, part), join(dir, part), { recursive: true });
+    for (const part of parts) {
+      await rm(join(dir, part), { recursive: true, force: true });
+      await cp(join(source, part), join(dir, part), { recursive: true });
+    }
     await mkdir(bin, { recursive: true });
     const launcher = join(bin, "prbot");
     const quoted = `'${join(dir, "bot", "prbot.mjs").replaceAll("'", `'\\''`)}'`;

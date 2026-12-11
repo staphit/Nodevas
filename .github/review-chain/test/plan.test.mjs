@@ -67,3 +67,25 @@ test("a change that is all one kind needs no split", () => {
   assert.equal(plan.layers.length, 1);
   assert.match(renderPlan(plan, { base: "main" }), /nothing to split/i);
 });
+
+test("a low-risk layer that removes a file its rule keeps is the owner's", () => {
+  const c = classify(
+    {
+      files: [{ path: "internal/engine/old_test.go", status: "removed", additions: 0, deletions: 30 }, file("docs/usage.md", 10), file("internal/engine/node.go", 5)],
+      pr: { author: "owner", isFork: false },
+    },
+    policy,
+  );
+  const plan = splitPlan(c, policy);
+  assert.deepEqual(
+    plan.layers.map((l) => [l.name, l.needsOwner]),
+    [
+      ["docs", false],
+      ["tests", true],
+      ["ordinary code", true],
+    ],
+  );
+  assert.match(plan.layers[1].note, /removes or renames 1 file/);
+  assert.equal(plan.ownerLines, 35);
+  assert.match(renderPlan(plan, { base: "main" }), /2\. tests  \[low risk · 1 file · 30 lines · the owner reads it\]/);
+});

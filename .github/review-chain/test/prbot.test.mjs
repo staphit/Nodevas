@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -53,4 +53,24 @@ test("install copies the bot and writes a launcher that runs it", (t) => {
   // Installing again replaces the copy.
   run(["install", "--dir", dir, "--bin", bin]);
   assert.ok(existsSync(join(dir, "bot", "prbot.mjs")));
+});
+
+test("install deletes nothing that is not its own", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "review-chain-install-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // A folder that holds something else (a mistyped --dir, a home folder) is refused, untouched.
+  const other = join(root, "documents");
+  mkdirSync(other);
+  writeFileSync(join(other, "thesis.txt"), "years of work\n");
+  assert.throws(() => run(["install", "--dir", other, "--bin", join(root, "bin")]), /not a prbot install/);
+  assert.equal(readFileSync(join(other, "thesis.txt"), "utf8"), "years of work\n");
+  assert.equal(existsSync(join(other, "bot")), false);
+  // A reinstall replaces the bot's own parts and leaves the rest of its folder alone.
+  const dir = join(root, "prbot");
+  run(["install", "--dir", dir, "--bin", join(root, "bin")]);
+  writeFileSync(join(dir, "notes.txt"), "mine\n");
+  writeFileSync(join(dir, "bot", "stale.mjs"), "// from an older version\n");
+  run(["install", "--dir", dir, "--bin", join(root, "bin")]);
+  assert.equal(readFileSync(join(dir, "notes.txt"), "utf8"), "mine\n");
+  assert.equal(existsSync(join(dir, "bot", "stale.mjs")), false);
 });

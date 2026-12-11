@@ -47,12 +47,15 @@ function groupReason(group) {
  */
 export function classify({ files, pr, truncated = false }, policy) {
   const judged = files.map((file) => {
-    let verdict = classifyFile(file.path, policy);
+    const after = classifyFile(file.path, policy);
+    const before = file.previousPath ? classifyFile(file.previousPath, policy) : null;
     // A rename moves a file out of one rule and into another: both count.
-    if (file.previousPath) {
-      const before = classifyFile(file.previousPath, policy);
-      if (rank(before.tier) > rank(verdict.tier)) verdict = before;
-    }
+    const verdict = before && rank(before.tier) > rank(after.tier) ? before : after;
+    // A file goes away when it is removed, and at its old path when it is
+    // renamed. That is guarded when the rule it leaves, or the one it lands
+    // in, keeps its files: a test renamed into docs is still a test removed.
+    const leaves = file.status === "removed" || file.status === "renamed" || before !== null;
+    const guarded = leaves && (!after.deletable || (before !== null && !before.deletable));
     return {
       path: normalize(file.path),
       previousPath: file.previousPath ? normalize(file.previousPath) : undefined,
@@ -62,6 +65,7 @@ export function classify({ files, pr, truncated = false }, policy) {
       tier: verdict.tier,
       group: verdict.group,
       deletable: verdict.deletable,
+      guarded,
     };
   });
 
@@ -71,8 +75,9 @@ export function classify({ files, pr, truncated = false }, policy) {
     stats.additions += file.additions;
     stats.deletions += file.deletions;
     const key = `${file.tier}\n${file.group}`;
-    const group = byGroup.get(key) ?? { tier: file.tier, name: file.group, files: 0, lines: 0, paths: [] };
+    const group = byGroup.get(key) ?? { tier: file.tier, name: file.group, files: 0, lines: 0, guarded: 0, paths: [] };
     group.files += 1;
+    group.guarded += file.guarded ? 1 : 0;
     group.lines += file.additions + file.deletions;
     group.paths.push(file.path);
     byGroup.set(key, group);
@@ -84,22 +89,25 @@ export function classify({ files, pr, truncated = false }, policy) {
   let tier = judged.reduce((worst, file) => (rank(file.tier) > rank(worst) ? file.tier : worst), "low");
   const reasons = groups.filter((group) => group.tier === tier).map(groupReason);
 
+  // What keeps a change from skipping a person whatever its size. In a human
+  // change the owner reads everything anyway, so it adds nothing there.
+  const raise = [];
+  const gone = judged.filter((file) => file.guarded);
+  if (tier !== "human" && gone.length > 0) {
+    raise.push(`removes or renames ${plural(gone.length, "file")}: ${gone.slice(0, 3).map((f) => f.previousPath ?? f.path).join(", ")}`);
+  }
   if (tier === "low") {
-    const gone = judged.filter((file) => (file.status === "removed" || file.status === "renamed") && !file.deletable);
-    const raise = [];
-    if (gone.length > 0) {
-      raise.push(`removes or renames ${plural(gone.length, "file")}: ${gone.slice(0, 3).map((f) => f.previousPath ?? f.path).join(", ")}`);
-    }
     if (stats.lines > policy.limits.lowMaxLines) {
       raise.push(`too large to skip a person: ${plural(stats.lines, "changed line")} (limit ${policy.limits.lowMaxLines})`);
     }
     if (stats.files > policy.limits.lowMaxFiles) {
       raise.push(`too large to skip a person: ${plural(stats.files, "file")} (limit ${policy.limits.lowMaxFiles})`);
     }
-    if (raise.length > 0) {
-      tier = "standard";
-      reasons.unshift(...raise);
-    }
+  }
+  const heldBack = raise.length > 0;
+  if (heldBack) {
+    if (tier === "low") tier = "standard";
+    reasons.unshift(...raise);
   }
 
   // Who and what is being judged decides before any path does.
@@ -116,7 +124,9 @@ export function classify({ files, pr, truncated = false }, policy) {
   }
 
   const small = policy.limits.standardAutoMaxLines > 0 && stats.lines <= policy.limits.standardAutoMaxLines;
-  const autoEligible = tier === "low" || (tier === "standard" && small && reasons.every((r) => !r.startsWith("removes or renames") && !r.startsWith("too large")));
+  // Removing ordinary code is an ordinary change: only a guarded removal or a
+  // low-risk change over its own size limit holds a small one back.
+  const autoEligible = tier === "low" || (tier === "standard" && small && !heldBack);
 
   return { tier, autoEligible, reasons, groups, files: judged, stats };
 }
