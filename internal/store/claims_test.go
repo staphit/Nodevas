@@ -326,7 +326,7 @@ func TestReleasingANodePutsItBackInTheQueue(t *testing.T) {
 	if _, err := st.ClaimNode(identity.Local, "design", "agent", 0, ""); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	if err := st.ReleaseClaim("design", "agent"); err != nil {
+	if err := st.ReleaseClaim(identity.Local, "design", "agent"); err != nil {
 		t.Fatalf("release: %v", err)
 	}
 
@@ -345,7 +345,7 @@ func TestReleasingSomebodyElsesClaimIsRefused(t *testing.T) {
 	}
 
 	var wrongOwner *ErrNotOwner
-	if err := st.ReleaseClaim("design", "second"); !errors.As(err, &wrongOwner) {
+	if err := st.ReleaseClaim(identity.Local, "design", "second"); !errors.As(err, &wrongOwner) {
 		t.Fatalf("error = %v, want ErrNotOwner", err)
 	}
 }

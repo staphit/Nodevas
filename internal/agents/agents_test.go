@@ -113,7 +113,7 @@ func TestMessagingAddressingLongPollAndLoopGuard(t *testing.T) {
 		t.Fatalf("agent broadcast err = %v, want ErrRefused", err)
 	}
 
-	// Send by node:<id> address.
+	// Send by node:<id> address: to the session that holds the node's claim.
 	res, err := hub.Send(ctx, SendInput{
 		Project:       "alpha",
 		SenderActor:   "bob",
@@ -121,6 +121,7 @@ func TestMessagingAddressingLongPollAndLoopGuard(t *testing.T) {
 		SenderAgent:   "codex",
 		To:            "node:node-1",
 		Body:          "Need the new schema on node-1",
+		Claims:        []ClaimInfo{{NodeID: "node-1", Owner: "alice"}},
 	})
 	if err != nil {
 		t.Fatalf("Send to node:node-1: %v", err)

@@ -167,6 +167,11 @@ func (s *Service) Turn(ctx context.Context, req TurnRequest, emit func(Event)) e
 	if err != nil {
 		return err
 	}
+	// An account that has lost the conversation's project runs no more
+	// turns in it, before any model is called.
+	if err := s.checkProject(ctx, conversation.Project, req.Actor.ID); err != nil {
+		return err
+	}
 	plan, err := s.plan(ctx, req.Actor, req.BrowserModel)
 	if err != nil {
 		return err
@@ -326,7 +331,13 @@ func (s *Service) Turn(ctx context.Context, req TurnRequest, emit func(Event)) e
 	}
 	// The turn's tokens count toward the usage report, partial ones too.
 	if usage.InputTokens+usage.OutputTokens > 0 {
-		_ = s.store.RecordUsage(storeCtx, conversation.ID, req.Actor.ID, conversation.Project,
+		// Access lost while the turn ran keeps its tokens the account's, but
+		// out of a project's report the account may no longer read.
+		usageProject := conversation.Project
+		if errors.Is(s.checkProject(storeCtx, usageProject, req.Actor.ID), ErrProjectDenied) {
+			usageProject = ""
+		}
+		_ = s.store.RecordUsage(storeCtx, conversation.ID, req.Actor.ID, usageProject,
 			string(plan.provider), plan.model, int(usage.InputTokens), int(usage.OutputTokens))
 	}
 	if err != nil {

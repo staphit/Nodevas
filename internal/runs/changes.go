@@ -28,7 +28,8 @@ const ChangesGrace = time.Hour
 const (
 	MaxPathBytes   = 1024
 	MaxPRURLBytes  = 512
-	maxCommitBytes = 64 // a SHA-256 object name; SHA-1 is 40
+	maxCommitBytes = 64        // a SHA-256 object name; SHA-1 is 40
+	maxInteger     = 1<<31 - 1 // the most an INTEGER column holds
 )
 
 var fileStatuses = map[string]bool{
@@ -79,6 +80,12 @@ func ValidateChanges(ch runnerwire.RunChanges) error {
 	}
 	if len(ch.Files) > runnerwire.MaxChangedFiles {
 		return invalidf("%d files, over %d", "%d 個檔案，超過 %d", len(ch.Files), runnerwire.MaxChangedFiles)
+	}
+	// 0 is a runner from before FilesTotal. A total below the list would
+	// make a cut list look whole; the run's files_changed column holds it.
+	if ch.FilesTotal < 0 || ch.FilesTotal > maxInteger || (ch.FilesTotal != 0 && ch.FilesTotal < len(ch.Files)) {
+		return invalidf("files total %d is not between the %d files listed and %d", "檔案總數 %d 不在列出的 %d 個檔案與 %d 之間",
+			ch.FilesTotal, len(ch.Files), maxInteger)
 	}
 	if len(ch.Patch) > runnerwire.MaxPatchBytes {
 		return invalidf("patch over %d bytes", "修補檔超過 %d 位元組", runnerwire.MaxPatchBytes)
@@ -178,6 +185,14 @@ func (s *Store) SetChanges(ctx context.Context, runID, runnerID string, ch runne
 	if ch.PatchTruncated {
 		truncated = 1
 	}
+	// The run counts every file the change touched, the ones its runner
+	// could not list too; Changes reads it back as FilesTotal.
+	total := max(ch.FilesTotal, len(files))
+	// Line counts are capped at what their INTEGER columns hold rather than
+	// refused: an agent can make git count billions of lines cheaply (many
+	// paths naming one big blob), and a refused report is a run whose files
+	// nobody can check.
+	additions, deletions := min(ch.Additions, maxInteger), min(ch.Deletions, maxInteger)
 	stored := false
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
 		stored = false
@@ -185,7 +200,7 @@ func (s *Store) SetChanges(ctx context.Context, runID, runnerID string, ch runne
 INSERT INTO run_changes (run_id, commit_sha, base, files, additions, deletions, patch, patch_truncated, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (run_id) DO NOTHING`,
-			runID, ch.Commit, ch.Base, string(rawFiles), int64(ch.Additions), int64(ch.Deletions),
+			runID, ch.Commit, ch.Base, string(rawFiles), int64(additions), int64(deletions),
 			patch, int64(truncated), s.stamp())
 		if err != nil {
 			return err
@@ -196,7 +211,7 @@ ON CONFLICT (run_id) DO NOTHING`,
 		stored = true
 		_, err = tx.ExecContext(ctx,
 			`UPDATE runs SET commit_sha = ?, files_changed = ?, additions = ?, deletions = ? WHERE id = ?`,
-			ch.Commit, int64(len(files)), int64(ch.Additions), int64(ch.Deletions), runID)
+			ch.Commit, int64(total), int64(additions), int64(deletions), runID)
 		return err
 	})
 	if err != nil {
@@ -214,11 +229,13 @@ ON CONFLICT (run_id) DO NOTHING`,
 func (s *Store) Changes(ctx context.Context, runID string) (*runnerwire.RunChanges, error) {
 	var out runnerwire.RunChanges
 	var files string
-	var additions, deletions, truncated int64
+	var additions, deletions, truncated, total int64
+	// The run's files_changed is FilesTotal (SetChanges); before it was
+	// reported, it was the length of the list.
 	err := s.db.QueryRowContext(ctx, `
-SELECT commit_sha, base, files, additions, deletions, patch, patch_truncated, patch_pruned
-FROM run_changes WHERE run_id = ?`, runID).Scan(
-		&out.Commit, &out.Base, &files, &additions, &deletions, &out.Patch, &truncated, &out.PatchPruned)
+SELECT c.commit_sha, c.base, c.files, c.additions, c.deletions, c.patch, c.patch_truncated, c.patch_pruned, r.files_changed
+FROM run_changes c JOIN runs r ON r.id = c.run_id WHERE c.run_id = ?`, runID).Scan(
+		&out.Commit, &out.Base, &files, &additions, &deletions, &out.Patch, &truncated, &out.PatchPruned, &total)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -232,6 +249,7 @@ FROM run_changes WHERE run_id = ?`, runID).Scan(
 		out.Files = []runnerwire.FileChange{}
 	}
 	out.Additions, out.Deletions, out.PatchTruncated = int(additions), int(deletions), truncated != 0
+	out.FilesTotal = max(int(total), len(out.Files))
 	return &out, nil
 }
 

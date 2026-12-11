@@ -26,6 +26,7 @@ import (
 	"nodevas/internal/httpapi/httpx"
 	"nodevas/internal/locale"
 	"nodevas/internal/logging"
+	"nodevas/internal/project"
 )
 
 // Request body caps. A turn carries one utterance plus a little context; the
@@ -94,6 +95,12 @@ func fail(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, copilot.ErrNotFound):
 		httpx.Err(c, http.StatusNotFound, locale.Errorf("not found", "找不到"))
+	case errors.Is(err, copilot.ErrProjectDenied):
+		// The members gate's own answer, for a restricted and a missing
+		// project alike, so the two cannot be told apart here either.
+		httpx.DenyProjectAccess(c)
+	case project.IsLookupFault(err):
+		httpx.ProjectLookupFailed(c, err)
 	case errors.Is(err, copilot.ErrInvalid), errors.Is(err, copilot.ErrInvalidSettings):
 		httpx.Err(c, http.StatusBadRequest, err)
 	case errors.Is(err, copilot.ErrBusy):

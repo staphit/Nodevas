@@ -53,6 +53,10 @@ type API struct {
 	// repo relays the agent workspace's browsing to runners (UseRepo); nil
 	// browses nothing.
 	repo *runners.RepoRelay
+	// writable reports whether a request's actor may change the project in
+	// dir (UseWritable); nil lets everyone who reaches a project change it,
+	// as on a server without membership.
+	writable func(r *http.Request, dir string) bool
 }
 
 // AutoRoute decides the dispatch dialog's route: manual is what the
@@ -65,6 +69,11 @@ func (a *API) UseAutoRoute(fn AutoRoute) { a.autoRoute = fn }
 // UseAsks lists a run's asks (GET /api/runs/:id/asks) from the agent
 // network's hub.
 func (a *API) UseAsks(hub *agents.Hub) { a.asks = hub }
+
+// UseWritable tells the routes that let any editor of a pipeline's project
+// read its work (humanAnyEditor) who an editor is (internal/members). The
+// members gate lets a viewer through a GET, so it cannot tell them.
+func (a *API) UseWritable(writable func(r *http.Request, dir string) bool) { a.writable = writable }
 
 // New builds the handler set.
 func New(pm *project.ProjectManager, reg *runners.Registry, d *runs.Dispatcher) *API {
@@ -429,13 +438,13 @@ func (a *API) visibleTo(c *gin.Context, reviewers bool) (runs.Record, bool) {
 		}
 		return r, true
 	}
-	_, projectName, ok := a.requestProject(c)
+	st, projectName, ok := a.requestProject(c)
 	if !ok {
 		return runs.Record{}, false
 	}
 	r, err := a.d.Store().Get(c.Request.Context(), c.Param("id"))
 	if err == nil && !r.Global && r.Project == projectName && !canSee(auth.ActorFrom(c.Request), r) &&
-		reviewers && a.anyEditorReviews(c, r.PipelineID) {
+		reviewers && a.anyEditorReviews(c, st, r.PipelineID) {
 		return r, true
 	}
 	if errors.Is(err, runs.ErrNotFound) || (err == nil && (r.Global || r.Project != projectName || !canSee(auth.ActorFrom(c.Request), r))) {
@@ -525,15 +534,28 @@ func (a *API) changes(c *gin.Context) {
 	c.JSON(http.StatusOK, runnerwire.RunChangesResponse{Changes: changes})
 }
 
-// anyEditorReviews reports whether pipeline id lets any editor of its project
-// give the person's review (humanAnyEditor). The members gate has already
-// checked the caller may read the project this request targets.
-func (a *API) anyEditorReviews(c *gin.Context, id string) bool {
-	if id == "" || auth.ActorFrom(c.Request).IsAgent() {
+// anyEditorReviews reports whether pipeline id lets the caller give the
+// person's review as an editor of its project (anyEditor), the project
+// this request targets, st.
+func (a *API) anyEditorReviews(c *gin.Context, st *store.Store, id string) bool {
+	if id == "" {
 		return false
 	}
 	p, err := a.d.Store().Pipeline(c.Request.Context(), id)
-	return err == nil && p.Pipeline.Human && p.Pipeline.HumanAnyEditor
+	return err == nil && a.anyEditor(c, st, p.Pipeline)
+}
+
+// anyEditor reports whether pipeline lets any editor of its project give
+// the person's review (humanAnyEditor) and the caller is a person who may
+// change st, the project this request targets. The members gate lets
+// anyone who may read the project through a GET, viewers included, so
+// write access is checked here: a viewer may not review, and is not shown
+// the work under review either.
+func (a *API) anyEditor(c *gin.Context, st *store.Store, pipeline runnerwire.Pipeline) bool {
+	if !pipeline.Human || !pipeline.HumanAnyEditor || auth.ActorFrom(c.Request).IsAgent() {
+		return false
+	}
+	return a.writable == nil || (st != nil && a.writable(c.Request, st.Root()))
 }
 
 func queryInt(c *gin.Context, key string, fallback int64) (int64, error) {

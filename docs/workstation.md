@@ -23,10 +23,12 @@ The server (the **hub**) shows the board, the runs, and their changes, but never
   - **Shared PC:** the single-user edition trusts everyone who can use this computer. Another user account on the same PC can open the app on loopback and, since runs start directly, start agents as you. Use it on a computer only you use; on a shared one, run a team hub with accounts. The one guard is not a sandbox either: any program on this computer that is not sandboxed (an agent allowed to run any command among them) can answer it as you.
   - **Team hub:** runs need your acceptance on the runner's own PC, at its terminal; the hub only shows "waiting for approval on <PC>" and why. It never approves a run, so a compromised hub cannot start one there; the hub's word on who started a run is shown, never trusted. Remote dispatch needs a step-up passcode and an auto-accept allowlist you set on the runner.
   - Remote merge is off until you turn it on.
-  - Reviews, plans and judges (goal QA and checklist checks) run read only, without the repository's own agent config; Claude Code also gets no WebFetch, WebSearch or Monitor there.
+  - Reviews, plans and judges (goal QA and checklist checks) run read only, without the repository's own agent config; Claude Code also gets no WebFetch, WebSearch or Monitor there. They run only in the background: a runner declines one offered as interactive, since whoever types at an agent's terminal can approve past read only.
   - Agent config a run adds or changes (`.claude/settings.json`, `.mcp.json`, `.codex/`, `.gemini/`, `opencode.json` and the like) is left out of its commit, and the worktree is kept so you can commit it yourself. `nodevas runner status` lists kept worktrees; `nodevas runner prune-kept [--dry-run]` removes those with nothing but the left-out config (branches stay); nothing removes them on its own. The list is locked while it is read or written (`kept-worktrees.lock` in the runner's data folder), so `prune-kept` or a second runner on the same data folder never drops a worktree a run just kept.
   - Permission prompts are refused at a headless run unless you [relay them](#permission-prompts-off-by-default), and an auto-accepted run is relayed only with `allow-shell` on.
   - The project explorer's **Files** tab shows your runners' repositories to you alone, read-only, and hides files that look like secrets (`.env`, keys, `.ssh`, credentials). `nodevas runner set repoBrowse off` and a runner restart turn that off.
+  - The hub learns each repository's name, folder and origin URL, the URL without the user name, password or token a clone URL can carry (`https://user:token@host/…`).
+  - **Take a look** opens the page a run made from your own computer, sandboxed: its scripts run, but it gets no cookies or browser storage, so it cannot read or set those of other web apps on this computer. A page that tries to keep data in the browser (`localStorage`, cookies) gets an error instead, so it may not work.
   - A run's **Workspace** (its worktree, branch and changes) is yours alone to browse, merge locally or discard, never an administrator's or an agent's; see [Agent workspace](#agent-workspace). `nodevas runner set workspaceActions false` and a runner restart turn merging and discarding off.
   - A **global agent** starts only on your own runner, in a repository added there, gets no board and keeps its branch on the runner unless you ask for a PR; see [Global agents](#global-agents). `nodevas runner set globalRuns off` and a runner restart decline them.
   - Put the hub behind Cloudflare Access; the runner connects with a service token.
@@ -60,7 +62,7 @@ Codex, Gemini CLI and `opencode run` cannot relay prompts, and an interactive ru
 Only the runner's owner can answer a permission prompt, in the same places as other asks:
 
 - **Allow**: this call only.
-- **Allow *tool* for the rest of this run**: later calls of that tool in the run go ahead without asking. For a shell command the button is **Allow this exact command for the rest of this run** and covers that command only. Neither is offered when the input was cut at 4 KB.
+- **Allow *tool* for the rest of this run**: later calls of that tool in the run go ahead without asking. Only tools that read, search or fetch (Read, Grep, WebFetch and the like) are allowed whole. For a shell command, Claude Code's Monitor and PowerShell included, the button is **Allow this exact command for the rest of this run** and covers that command only; for a tool Nodevas does not know it is **Allow this exact call for the rest of this run**. For a file edit (Write, Edit, MultiEdit, NotebookEdit) it is **Allow *tool* in this run's own copy for the rest of this run**: it covers files inside the run's worktree, as they resolve on the runner, and a file anywhere else, or a hidden one such as `.git/…` or `.claude/…`, still asks every time and can be allowed once only. None is offered when the input was cut at 4 KB.
 - **Deny**.
 
 The web has no note field on permission prompts. A prompt nobody answers is denied after 5 minutes, and open prompts expire when the run ends.
@@ -134,7 +136,7 @@ A verify job runs no agent and no model. It runs code an agent wrote, outside th
 With **Merge approved PRs** on, the autopilot merges a task's approved PR once its checks pass; your runner merges with your `gh` login. That needs a person's review (**Who approves the PR**: **A person** or **Agents, then a person**) unless you also turn on **Merge without a person's review**. Without a person's review, a PR waits for you ("Not merged without you: …"; **Approve** to merge, or **Request changes**) when:
 
 - it changes a sensitive path (below); the reason names up to 8 of them;
-- its changed files cannot be read, its runner reported none, or it changes 2000 files or more;
+- its changed files cannot be read, its runner reported none, a run that finished or opened a PR has no report of its files on the hub, or its runner could not list them all: 2000 files or more, a list too long to send, a path over 1024 bytes, or a commit with no files listed (a runner older than the hub does not say when it shortens a list to send it, and cuts a long path short, so update runners along with the hub);
 - its head is not a commit the autopilot's own runs made, or the run that opened it is not known.
 
 A path is sensitive when any folder in it, or the file itself, has one of these names: `.github`, `.gitlab`, `.circleci`, `.buildkite`, `.husky`, `.devcontainer`, `.claude`, `.cursor`, `.vscode`, `scripts`, `.codex`, `.gemini`, `.agents`, `_agents`, `.agent`, `.opencode`. A file is sensitive in any folder by its name:
@@ -152,7 +154,7 @@ A path is sensitive when any folder in it, or the file itself, has one of these 
 - Ruby, PHP, JVM and .NET: `Gemfile`, `Gemfile.lock`, `composer.json`, `composer.lock`, `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle`, `settings.gradle.kts`, `gradle-wrapper.properties`, `NuGet.config`, `Directory.Build.props`, `Directory.Build.targets`, `packages.lock.json`;
 - test runners, names starting with: `vitest.config.`, `vitest.workspace.`, `vite.config.`, `jest.config.`, `playwright.config.`, `cypress.config.`, `karma.conf.`, `.mocharc`, `phpunit.xml`.
 
-Names match in any letter case, and a rename counts by its old and new path. The staged pipeline's diff guard uses the same list: an Executor change to one of these paths needs the reviewers' approval, or a person's when the stages have no Reviewer.
+Names match in any letter case, look-alike letters a Mac or Windows file system takes for the same one (such as `ſ` for `s`) included, and a rename counts by its old and new path. The staged pipeline's diff guard uses the same list: an Executor change to one of these paths needs the reviewers' approval, or a person's when the stages have no Reviewer. So does an Executor change whose files its runner could not all list, or never reported: it is never let through by the small-change review skip, and an earlier round's approval does not carry over to it. A Tester round whose files could not all be listed fails, like one that changed files other than tests.
 
 ## Agent performance
 
@@ -176,7 +178,7 @@ https://github.com/user-attachments/assets/ab98a136-677c-473e-9f94-45a330ec74e6
 
 The goal's **Autopilot** button in the node panel opens it in Station. The goal is broken into tasks; each one is implemented, checked by CI, reviewed by other models and revised, then waits for you.
 
-The requirement can change mid-way. Tell the copilot how it changes: it pauses the goal's autopilot, records the change on the goal under **Revisions**, and a replan run re-evaluates the tasks — done ones stay, obsolete ones are skipped (kept with their history), ones in progress are only flagged, new ones are added. While it runs the pill reads **Revising…**. When it ends, the copilot tells you what was kept, changed, skipped and added, and asks whether to resume; nothing resumes until you say yes. See [COPILOT.md](../COPILOT.md#revising-a-goal-mid-way).
+The requirement can change mid-way. Tell the copilot how it changes: it pauses the goal's autopilot, records the change on the goal under **Revisions**, and a replan run re-evaluates the tasks — done ones stay, obsolete ones are skipped (kept with their history), ones in progress are only flagged, new ones are added. A review, a decision, or a step kept for people is never skipped or changed by the replan: it is only flagged for you to decide. While it runs the pill reads **Revising…**. When it ends, the copilot tells you what was kept, changed, skipped and added, and asks whether to resume; nothing resumes until you say yes. See [COPILOT.md](../COPILOT.md#revising-a-goal-mid-way).
 
 https://github.com/user-attachments/assets/dbbfbb85-5ddd-484d-a669-4582c849ab5b
 

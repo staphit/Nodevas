@@ -50,6 +50,9 @@ func (r *Repo) CommitPatch(ctx context.Context, sha string, max int) (patch stri
 	if max <= 0 {
 		max = MaxPatchBytes
 	}
+	if err := r.secure(); err != nil {
+		return "", false, err
+	}
 	full := []string{
 		"-c", "core.hooksPath=" + noHooksPath(),
 		"-c", "core.fsmonitor=false",

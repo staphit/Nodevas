@@ -9,12 +9,12 @@ This document describes how Nodevas release artifacts are built and signed.
   currently published **unsigned**, so SmartScreen may warn; verify them with
   the checksums below. The installer has no folder picker: it installs to
   Program Files (all users) or `%LOCALAPPDATA%\Programs` (just me), and an
-  upgrade keeps the folder of the previous install. An all-users folder outside
-  Program Files (from an older installer or `/D=`) is given Program Files'
-  permissions, so only administrators can change the files in it. A just-me
-  folder outside `%LOCALAPPDATA%\Programs` is limited to SYSTEM,
-  administrators and the installing user (files another account already
-  owns there keep their owner).
+  upgrade keeps the folder of the previous install. An install anywhere else
+  (from an older installer or `/D=`) moves to one of those two folders on its
+  next install or upgrade, before any file is written, and its Start menu and
+  desktop shortcuts move with it: other accounts may be able to change the
+  files in such a folder, even while they are being written. A `/D=` folder
+  outside those two is therefore not used.
 - **macOS**: the universal DMG and ZIP produced by `electron-builder`, built
   unsigned and then signed and notarized with Apple credentials, when
   configured, by a separate job (below).
@@ -40,6 +40,18 @@ GitHub token can only read; a separate publish job, which runs no build or
 dependency code, takes the artifacts (kept for one day) and uploads them to the
 corresponding GitHub release. No release artifact is built on a developer
 machine.
+
+The build jobs restore no GitHub Actions cache. Any run on the default branch
+can write that cache, and Go trusts the module sources and build outputs a
+cache hands back, so a cache another run wrote could end up in a release.
+Each release downloads its Go modules again (checked against `go.sum`) and
+its npm packages (checked against the lockfiles). The hub's container image
+and the runner binaries ([`container.yml`](../.github/workflows/container.yml))
+are built the same way, and the images that build runs (QEMU's
+`tonistiigi/binfmt`, BuildKit's `moby/buildkit` and its SBOM scanner) are
+pinned by digest, like the Dockerfile's base images.
+`desktop/scripts/release-workflows.test.mjs` checks both rules on every CI
+run.
 
 On macOS the build job holds no secrets and always builds unsigned. A
 separate `sign-macos` job in the `release` environment, which checks nothing

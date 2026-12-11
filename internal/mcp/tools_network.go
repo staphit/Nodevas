@@ -471,6 +471,9 @@ func (c *Client) ListTeam(ctx context.Context, filter string, all bool) (listTea
 
 	var lines []string
 	projected := make([]TeamSession, 0, len(resp.Sessions))
+	// What another session says about itself is peer text, as its mail is
+	// (formatInbox): it cannot forge a tag of the hub's here either.
+	esc := agents.EscapeTrustMarkers
 	for _, s := range resp.Sessions {
 		status := s.State
 		if !s.Online {
@@ -480,7 +483,9 @@ func (c *Client) ListTeam(ctx context.Context, filter string, all bool) (listTea
 		if s.Branch != "" {
 			loc += "@" + s.Branch
 		}
-		doing := s.Doing
+		loc = esc(loc)
+		address := esc(s.Address())
+		doing := esc(s.Doing)
 		if s.NodeID != "" && doing != "" {
 			doing = fmt.Sprintf("[%s] %s", s.NodeID, doing)
 		} else if s.NodeID != "" {
@@ -491,13 +496,13 @@ func (c *Client) ListTeam(ctx context.Context, filter string, all bool) (listTea
 			marker = " <- you"
 		}
 		lines = append(lines, fmt.Sprintf("%s (%s, %s) %s %s%s",
-			s.Address(), s.Agent, status, loc, doing, marker))
+			address, s.Agent, status, loc, doing, marker))
 		projected = append(projected, TeamSession{
-			Address: s.Address(),
+			Address: address,
 			Agent:   s.Agent,
 			State:   status,
 			Repo:    loc,
-			Doing:   s.Doing,
+			Doing:   esc(s.Doing),
 			NodeID:  s.NodeID,
 		})
 	}
@@ -768,6 +773,14 @@ func (c *Client) ApproveTool(ctx context.Context, tool string, input json.RawMes
 	// fields it does not know, which denies the call: safe.
 	if len(input) > agents.MaxAskToolInputBytes {
 		body["toolInputTruncated"] = true
+	}
+	// Only when every file the whole call writes resolves inside the run's
+	// worktree, here on its machine: the hub lets an allow for the run of a
+	// file tool cover such calls and no others, so ~/.zshenv or a
+	// LaunchAgent always asks. A server from before the field refuses it,
+	// which denies the call: safe.
+	if agents.FileTool(tool) && c.writesOnlyInWorkDir(input) {
+		body["toolPathInWorktree"] = true
 	}
 	var resp struct {
 		Ask         agents.Ask `json:"ask"`

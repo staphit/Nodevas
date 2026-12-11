@@ -94,7 +94,10 @@ func (a *API) postRelease(c *gin.Context) {
 		return
 	}
 	st := httpx.StoreFor(c.Request, a.pm)
-	if err := st.ReleaseClaim(id, body.Owner); err != nil {
+	if err := st.ReleaseClaim(auth.ActorFrom(c.Request), id, body.Owner); err != nil {
+		if httpx.WriteDenied(c, err) {
+			return
+		}
 		respondClaimError(c, err)
 		return
 	}

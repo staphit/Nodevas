@@ -283,6 +283,14 @@ func (d *Dispatcher) testerEnded(ctx context.Context, p PipelineRecord, r Record
 		d.testerRetry(ctx, p, r, "you wrote no tests: write tests for the acceptance criteria that fail until they are implemented", notified)
 		return
 	}
+	// The check below sees only the files the runner listed; a padded
+	// change could hide a non-test file past them.
+	if changes.FilesIncomplete() {
+		d.testerRetry(ctx, p, r, fmt.Sprintf(
+			"the runner could not list every file you changed (it listed %d): write only the tests (files matching the test globs), and no other files",
+			len(changes.Files)), notified)
+		return
+	}
 	if bad := NonTestFiles(workflowOf(p).TestGlobs, changes.Files); len(bad) > 0 {
 		d.testerRetry(ctx, p, r, fmt.Sprintf(
 			"tester changed non-test files %s: write tests only (files matching the test globs) and leave the implementation to the Executor",
@@ -410,35 +418,47 @@ func (d *Dispatcher) executorEnded(ctx context.Context, p PipelineRecord, r Reco
 }
 
 // executorChanges is every file the pipeline's Executor runs changed, and
-// how many lines.
-func (d *Dispatcher) executorChanges(ctx context.Context, p PipelineRecord) ([]runnerwire.FileChange, int, error) {
+// how many lines. incomplete says a run's runner could not list all its
+// files (runnerwire.RunChanges.FilesIncomplete), or the hub has no report
+// for a run that succeeded, so files may leave out the very ones the guard
+// looks for.
+func (d *Dispatcher) executorChanges(ctx context.Context, p PipelineRecord) (files []runnerwire.FileChange, lines int, incomplete bool, err error) {
 	runs, err := d.store.PipelineRuns(ctx, p.ID)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
-	var files []runnerwire.FileChange
-	lines := 0
 	for _, run := range runs {
 		if run.Role != engine.RoleExecutor || run.Status != runnerwire.RunSucceeded {
 			continue
 		}
 		ch, err := d.store.Changes(ctx, run.ID)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		if ch == nil {
+			// A run that succeeded always reports, even "nothing changed":
+			// its report was refused or lost, and the run may have changed
+			// anything.
+			incomplete = true
 			continue
 		}
 		files = append(files, ch.Files...)
 		lines += ch.Additions + ch.Deletions
+		incomplete = incomplete || ch.FilesIncomplete()
 	}
-	return files, lines, nil
+	return files, lines, incomplete, nil
 }
+
+// guardIncomplete stands in a guard report's Sensitive list for the files an
+// Executor changed that its runner could not list, or never reported: any of
+// them may be a test or build file, so the guard cannot call the change
+// clean.
+const guardIncomplete = "(changed-file list incomplete)"
 
 // guardStep checks the Executor's diff against the Tester's files and test
 // infrastructure, then moves to CI, review or approval.
 func (d *Dispatcher) guardStep(ctx context.Context, p PipelineRecord, r Record, notified bool) {
-	files, lines, err := d.executorChanges(ctx, p)
+	files, lines, incomplete, err := d.executorChanges(ctx, p)
 	if err != nil {
 		d.endPipeline(ctx, p, r, runnerwire.PipelineFailed, "cannot read the Executor's changes: "+err.Error(), notified)
 		return
@@ -452,8 +472,15 @@ func (d *Dispatcher) guardStep(ctx context.Context, p PipelineRecord, r Record, 
 			report.Sensitive = append(report.Sensitive, extra)
 		}
 	}
+	// So does a list that is not whole: an Executor can pad its change until
+	// the paths above are the ones its runner cut.
+	if incomplete {
+		report.Sensitive = append(report.Sensitive, guardIncomplete)
+	}
 	slices.Sort(report.Sensitive)
-	if p.Guard != nil && p.Guard.Approved && slices.Equal(p.Guard.Touched, report.Touched) &&
+	// A sign-off from an earlier round carries over to the same protected
+	// files, never to a list that is not whole: what it left out may differ.
+	if p.Guard != nil && p.Guard.Approved && !incomplete && slices.Equal(p.Guard.Touched, report.Touched) &&
 		slices.Equal(p.Guard.Sensitive, report.Sensitive) {
 		report.Approved, report.ApprovedBy = true, p.Guard.ApprovedBy
 	}
@@ -529,7 +556,7 @@ func (d *Dispatcher) ciDecided(ctx context.Context, p PipelineRecord, r Record, 
 			": read the failing checks on the pull request and fix them without changing the Tester's tests."), notified)
 		return
 	}
-	_, lines, err := d.executorChanges(ctx, p)
+	_, lines, _, err := d.executorChanges(ctx, p)
 	if err != nil {
 		d.endPipeline(ctx, p, r, runnerwire.PipelineFailed, "cannot read the Executor's changes: "+err.Error(), notified)
 		return
@@ -580,6 +607,10 @@ func guardNotice(g *runnerwire.GuardReport) string {
 		b.WriteString("- " + p + " (written by the Tester)\n")
 	}
 	for _, p := range g.Sensitive {
+		if p == guardIncomplete {
+			b.WriteString("- its runner could not list (or never reported) every file the Executor changed: read the whole diff for changes to tests, CI, build or manifest files\n")
+			continue
+		}
 		b.WriteString("- " + p + " (test or build infrastructure)\n")
 	}
 	b.WriteString("Approve these changes only if they are justified, with a final line: TESTS: approve-changes")

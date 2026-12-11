@@ -214,7 +214,9 @@ func stripURLControls(raw string) string {
 // which is how attachments are referenced). Everything else becomes "".
 //
 // The returned string is the control-character-stripped form, never the raw
-// input, so the browser resolves exactly the string that was checked.
+// input, so the browser resolves exactly the string that was checked. The one
+// rewrite is a protocol-relative `//host/x`, which comes back as
+// `https://host/x` (see safeRelativeURL).
 func SafeURL(raw string) string {
 	url := stripURLControls(raw)
 	if url == "" {
@@ -223,7 +225,7 @@ func SafeURL(raw string) string {
 	scheme, rest, hasScheme := splitURLScheme(url)
 	if !hasScheme {
 		// Relative: `/path`, `./x`, `#anchor`, `?q=1`, `img.png`.
-		return url
+		return safeRelativeURL(url)
 	}
 	switch scheme {
 	case "http", "https", "mailto":
@@ -234,6 +236,38 @@ func SafeURL(raw string) string {
 		}
 	}
 	return ""
+}
+
+// safeRelativeURL keeps a scheme-less reference only when it cannot name a
+// host. An exported file is opened from disk, so its base URL is file:///…,
+// and a network-path reference takes that scheme: `//host/x` becomes
+// file://host/x, which Windows opens as the UNC path \\host\x and greets with
+// the user's SMB sign-in as soon as an image loads. That is the file: access
+// SafeURL exists to block.
+//
+//   - A backslash before the query or fragment is refused. Browsers read it as
+//     `/` in a file: or web URL (so `\\host`, `/\host` and `\/host` all name a
+//     host), and Word and Windows take a leading `\\` as a UNC path. No real
+//     document link needs one there.
+//   - Exactly two leading slashes is a plain protocol-relative link, the kind
+//     copied from web pages. It is pinned to https, so the export shows the
+//     same web image the app does instead of inheriting file:.
+//   - Three or more leading slashes is not a usable web link and is refused.
+func safeRelativeURL(url string) string {
+	path := url
+	if cut := strings.IndexAny(path, "?#"); cut >= 0 {
+		path = path[:cut]
+	}
+	if strings.Contains(path, `\`) {
+		return ""
+	}
+	if !strings.HasPrefix(path, "//") {
+		return url
+	}
+	if len(path) == 2 || path[2] == '/' {
+		return ""
+	}
+	return "https:" + url
 }
 
 // splitURLScheme reports the lowercased scheme of an absolute URL. A colon

@@ -86,12 +86,23 @@ func (a *API) GetProjectExport(c *gin.Context) {
 	if target == "" {
 		target = a.currentName(c.Request)
 	}
+	// /api/projects is exempt from the per-request project gate, so this
+	// route answers for the name itself, as the gate would: with membership,
+	// a name that is not there and a project the caller may not read get the
+	// same 403 (an administrator still hears why), or the difference would
+	// tell which restricted names exist.
 	scope, err := a.pm.ExportScope(target)
 	if err != nil {
-		httpx.Err(c, http.StatusBadRequest, err)
+		httpx.RefuseUnknownProject(c, err, a.access != nil)
 		return
 	}
 	root := scope.Root()
+	if a.access != nil && !a.access.Readable(c.Request, root.Path) {
+		httpx.DenyProjectAccess(c)
+		return
+	}
+	// A project the caller may read, with a restricted one inside: that the
+	// export cannot include it is theirs to know.
 	if a.access != nil && !a.access.ReadableTree(c.Request, root.Path) {
 		httpx.Coded(c, http.StatusForbidden, "PROJECT_ACCESS_DENIED",
 			locale.Errorf("the export would include a project you are not a member of", "這次匯出會包含你不是成員的專案"), nil)

@@ -18,10 +18,14 @@ func TestAccountRoutesDoNotTellRestrictedNamesFromMissingOnes(t *testing.T) {
 		t.Fatalf("restrict other: %d %s", response.Code, response.Body)
 	}
 
-	for _, path := range []string{"/api/runs/budget", "/api/analytics/overview", "/api/copilot/conversations"} {
+	// The export reads ?project= itself (/api/projects is exempt from the
+	// per-request project), so it is listed with the account routes.
+	for _, path := range []string{"/api/runs/budget", "/api/analytics/overview", "/api/copilot/conversations", "/api/projects/export"} {
 		restricted := f.do(t, &f.dan, http.MethodGet, path+"?project=other", "", nil)
 		missing := f.do(t, &f.dan, http.MethodGet, path+"?project=nosuch", "", nil)
-		if restricted.Code != missing.Code || errorCode(t, restricted) != errorCode(t, missing) {
+		// The whole answer, not only its status and code: a message of its
+		// own would tell the two apart just as well.
+		if restricted.Code != missing.Code || restricted.Body.String() != missing.Body.String() {
 			t.Errorf("%s: restricted %d %s, missing %d %s", path,
 				restricted.Code, restricted.Body, missing.Code, missing.Body)
 		}

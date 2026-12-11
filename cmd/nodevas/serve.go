@@ -654,8 +654,14 @@ func serve(args []string) {
 	if relay := srv.RunnerLLM(); relay != nil {
 		runnerLLM = relay
 	}
+	followups := copilotFollowups(srv, pm)
 	copilotService, err := newCopilotService(serveConfig.Copilot, remote, pm, database, srv.BuiltHandler, runnerLLM,
-		copilotFollowups(srv, pm))
+		func(opts *copilot.Options) {
+			// A conversation's project comes from the request body, which
+			// the members gate never sees.
+			opts.MayRead = srv.AccountMayRead
+			followups(opts)
+		})
 	if err != nil {
 		fatalf("copilot: %v", err)
 	}

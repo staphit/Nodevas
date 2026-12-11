@@ -44,7 +44,8 @@ const (
 	// MaxPatchBytes caps RunChanges.Patch; a bigger diff keeps the file list
 	// and counts and drops the patch (PatchTruncated).
 	MaxPatchBytes = 1 << 20
-	// MaxChangedFiles caps RunChanges.Files.
+	// MaxChangedFiles caps RunChanges.Files; FilesTotal still counts every
+	// file.
 	MaxChangedFiles = 2000
 	// MaxChangesMessageBytes caps one changes message, in place of
 	// MaxMessageBytes: a full MaxPatchBytes patch escapes to well over 1 MiB
@@ -67,11 +68,17 @@ type FileChange struct {
 // RunChanges is what a run changed: `git diff <base>...<commit>`.
 type RunChanges struct {
 	// Commit is the run's commit SHA; "" when the agent changed nothing.
-	Commit    string       `json:"commit"`
-	Base      string       `json:"base"`
-	Files     []FileChange `json:"files"`
-	Additions int          `json:"additions"`
-	Deletions int          `json:"deletions"`
+	Commit string       `json:"commit"`
+	Base   string       `json:"base"`
+	Files  []FileChange `json:"files"`
+	// FilesTotal is how many files the change touched, counted before the
+	// runner cut Files to MaxChangedFiles or to fit the message, or left out
+	// a file whose path is too long to send: more than len(Files) says the
+	// list leaves files out. A runner from before it sends none (0); see
+	// FilesIncomplete.
+	FilesTotal int `json:"filesTotal,omitempty"`
+	Additions  int `json:"additions"`
+	Deletions  int `json:"deletions"`
 	// Patch is the unified diff, at most MaxPatchBytes.
 	Patch          string `json:"patch,omitempty"`
 	PatchTruncated bool   `json:"patchTruncated,omitempty"`
@@ -79,6 +86,23 @@ type RunChanges struct {
 	// the files and counts are what is left. The hub ignores it in a
 	// runner's report.
 	PatchPruned bool `json:"patchPruned,omitempty"`
+}
+
+// FilesIncomplete reports whether Files may leave out a file the change
+// touched. A check that looks for a path in Files (the autopilot's merge
+// hold, the staged pipeline's diff guard) must then fail closed: an agent
+// can pad its change until the path that matters is the one cut. It is
+// incomplete when:
+//   - the runner counted more files than it listed (FilesTotal);
+//   - the list is at MaxChangedFiles, where a runner from before FilesTotal
+//     cut it without saying so (one that dropped files to fit the message
+//     said nothing either and cannot be told apart: such runners must be
+//     upgraded);
+//   - there is a commit but no file listed, which is what a runner sends
+//     when git could not list them.
+func (c *RunChanges) FilesIncomplete() bool {
+	return c.FilesTotal > len(c.Files) || len(c.Files) >= MaxChangedFiles ||
+		(c.Commit != "" && len(c.Files) == 0)
 }
 
 // PRInfo is a run's pull request as the runner last saw it.

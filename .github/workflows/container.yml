@@ -32,11 +32,27 @@ jobs:
           # The job's token can push images: only the sign-in step gets it.
           persist-credentials: false
 
+      # The images these two actions run are pinned by digest, as the
+      # Dockerfile's are: a tag can be repointed, a digest cannot. Left to
+      # their defaults they run tonistiigi/binfmt:latest (privileged, on the
+      # runner itself) and moby/buildkit:buildx-stable-1 (which pushes), in
+      # a job whose token can push the image. To update one, resolve the new
+      # tag's digest (docker buildx imagetools inspect <image>:<tag>) and
+      # replace both.
       - name: Set up QEMU
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          # Only the emulator the arm64 build needs.
+          platforms: arm64
+          # No cache in a job that publishes: an image another run cached
+          # would be loaded into this runner's Docker.
+          cache-image: false
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Sign in to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -71,10 +87,15 @@ jobs:
           # build of the same commit for them.
           build-args: |
             NODEVAS_COMMIT=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # No build cache in a job that publishes: any run on the default
+          # branch can write the Actions cache, and BuildKit trusts the
+          # layers it restores, so a layer another run wrote would go into
+          # the published image.
           provenance: mode=max
-          sbom: true
+          # The SBOM scanner BuildKit runs, pinned like the images above: its
+          # default is docker/buildkit-syft-scanner:stable-1, and what it
+          # writes is published with the image.
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
 
   # The nodevas binary for runner PCs and standalone installs, so neither needs
   # Go. GitHub is its trust root, not the hub: each binary gets a GitHub build
@@ -107,11 +128,13 @@ jobs:
           persist-credentials: false
 
       # No build cache in a job that publishes: a cache another run wrote
-      # would go into a signed binary.
+      # would go into a signed binary. setup-node turns one on by itself when
+      # a package.json names npm as its package manager.
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
+          package-manager-cache: false
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -223,9 +246,13 @@ jobs:
             moving+=("${GITHUB_REF_NAME}")
           fi
 
+          # scripts/install.sh reads the push time in this form, to tell a
+          # build from before the last runner security fix (SECURITY_FLOOR).
+          created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           annotations=(
             --annotation "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
             --annotation "org.opencontainers.image.revision=${GITHUB_SHA}"
+            --annotation "org.opencontainers.image.created=${created}"
             --annotation "org.opencontainers.image.description=nodevas command-line binary (scripts/install.sh)"
           )
           cd dist

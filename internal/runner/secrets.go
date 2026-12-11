@@ -3,6 +3,8 @@ package runner
 import (
 	"path"
 	"strings"
+
+	"nodevas/internal/pathfold"
 )
 
 // The secret deny list of repo browsing (repobrowse.go): files that may hold
@@ -23,9 +25,12 @@ var secretExts = map[string]bool{".pem": true, ".key": true, ".p12": true, ".pfx
 // envExamples are the .env files meant to be shared.
 var envExamples = map[string]bool{".env.example": true, ".env.sample": true, ".env.template": true}
 
-// secretName reports whether a file or directory named name is hidden.
+// secretName reports whether a file or directory named name is hidden. The
+// name is folded the way a case-insensitive file system folds it
+// (pathfold): on macOS a read of ſecrets.yaml, with a long s, opens
+// secrets.yaml, and the name asked for is all there is to check.
 func secretName(name string) bool {
-	n := strings.ToLower(name)
+	n := pathfold.Fold(name)
 	switch {
 	case secretDirs[n], secretNames[n]:
 		return true

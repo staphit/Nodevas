@@ -51,16 +51,7 @@ func copilotFollowups(srv *server.Server, pm *project.ProjectManager) func(*copi
 					active[r.NodeID] = true
 				}
 			}
-			statuses := engine.ComputeStatuses(g, rs)
-			var goal copilot.Goal
-			if node := g.NodeByID(goalID); node != nil {
-				goal.Title = node.Title
-			}
-			for _, m := range autopilot.GoalMembers(g, goalID) {
-				goal.Tasks = append(goal.Tasks, copilot.GoalTask{ID: m.ID, Title: m.Title, After: m.After,
-					Status: string(statuses[m.ID]), Active: active[m.ID]})
-			}
-			return goal, nil
+			return copilotGoal(g, rs, goalID, active), nil
 		}
 		// P6: a draft plan run's recorded plan, read as the follow-up's
 		// account, which deliver has already checked is the run's creator.
@@ -72,33 +63,78 @@ func copilotFollowups(srv *server.Server, pm *project.ProjectManager) func(*copi
 		opts.NotifyFollowup = func(accountID, conversationID string) {
 			srv.NotifyAccount(accountID, copilot.FollowupEvent, conversationID)
 		}
-		opts.SkipTask = func(_ context.Context, name, nodeID, by, note string) error {
-			if err := board.SetStatus(name, nodeID, engine.StatusSkipped, by, note); err != nil {
+		opts.SkipTask = func(_ context.Context, name, nodeID string, as identity.Actor, note string) error {
+			if err := copilotSkipTask(pm, name, nodeID, as, note); err != nil {
 				return err
 			}
 			srv.NotifyProject(name, "state-changed", "")
 			return nil
 		}
-		opts.NoteTask = func(_ context.Context, name, nodeID, accountID, note string) error {
-			st, err := pm.StoreFor(name)
-			if err != nil {
-				return err
-			}
-			content, rev, err := st.LoadNodeContent(nodeID)
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-			updated, changed := copilot.AppendRevision(content, copilot.RevisionStamp(), note)
-			if !changed {
-				return nil
-			}
-			if _, _, err := st.SaveNodeContent(identity.Actor{ID: accountID, Name: "copilot revision"}, nodeID, updated, rev); err != nil {
+		opts.NoteTask = func(_ context.Context, name, nodeID string, as identity.Actor, note string) error {
+			changed, err := copilotNoteTask(pm, name, nodeID, as, note)
+			if err != nil || !changed {
 				return err
 			}
 			srv.NotifyProject(name, "node-changed", nodeID)
 			return nil
 		}
 	}
+}
+
+// copilotGoal is a goal's title and its tasks as a follow-up reads them:
+// each with its status, whether a run (not a plan run) is going on it, and
+// its type and write_access.
+func copilotGoal(g *engine.Graph, rs *engine.RunState, goalID string, active map[string]bool) copilot.Goal {
+	statuses := engine.ComputeStatuses(g, rs)
+	var goal copilot.Goal
+	if node := g.NodeByID(goalID); node != nil {
+		goal.Title = node.Title
+	}
+	for _, m := range autopilot.GoalMembers(g, goalID) {
+		task := copilot.GoalTask{ID: m.ID, Title: m.Title, After: m.After,
+			Status: string(statuses[m.ID]), Active: active[m.ID]}
+		if node := g.NodeByID(m.ID); node != nil {
+			task.Type, task.WriteAccess = g.TypeOf(node), node.WriteAccess
+		}
+		goal.Tasks = append(goal.Tasks, task)
+	}
+	return goal
+}
+
+// copilotSkipTask sets a goal task skipped for a revision, as as: the
+// replan's agent (copilot.revisionActor). It goes through the agents' status
+// path, not the hub's own SetStatus, so the node's write_access and its
+// type's completion rule apply: a skip the agent could not make itself (a
+// Review, a human-only node) is refused, not made by the hub on its word.
+func copilotSkipTask(pm *project.ProjectManager, name, nodeID string, as identity.Actor, note string) error {
+	st, err := pm.StoreFor(name)
+	if err != nil {
+		return err
+	}
+	_, err = st.ReportStatus(as, nodeID, engine.StatusSkipped, as.Name, note, "", "")
+	return err
+}
+
+// copilotNoteTask appends a revision's change to a goal task's body, as as
+// (the replan's agent), so a node whose write_access keeps that agent out
+// refuses it. changed is false when the task already ends with it.
+func copilotNoteTask(pm *project.ProjectManager, name, nodeID string, as identity.Actor, note string) (bool, error) {
+	st, err := pm.StoreFor(name)
+	if err != nil {
+		return false, err
+	}
+	content, rev, err := st.LoadNodeContent(nodeID)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	updated, changed := copilot.AppendRevision(content, copilot.RevisionStamp(), note)
+	if !changed {
+		return false, nil
+	}
+	if _, _, err := st.SaveNodeContent(as, nodeID, updated, rev); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // observeCopilotFollowups tells the copilot about every run change, and
@@ -120,7 +156,7 @@ func copilotRunInfo(r runs.Record) copilot.RunInfo {
 	return copilot.RunInfo{
 		ID: r.ID, Project: r.Project, NodeID: r.NodeID, Kind: r.Kind, Status: r.Status, Error: r.Error,
 		CreatedBy: r.CreatedBy, RetryOf: r.RetryOf, Summary: r.Summary,
-		Draft: r.Draft, Agent: r.Agent, Model: r.Model,
+		Draft: r.Draft, Agent: r.Agent, Model: r.Model, Role: r.Role,
 		MayFallBack: r.Status == runnerwire.RunFailed && runnerwire.FallbackWorthy(r.FailureKind) && len(r.Fallbacks) > 0,
 	}
 }

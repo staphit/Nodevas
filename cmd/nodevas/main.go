@@ -112,7 +112,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr,
 		"       nodevas db install-postgres [--archive <file>] [--target os-arch] [--out <dir>]  (offline install of the pinned PostgreSQL)")
 	fmt.Fprintln(os.Stderr,
-		"       nodevas db import-sqlite [--project <dir>] [--report]  (one-time import of a pre-PostgreSQL workspace's nodevas.db)")
+		"       nodevas db import-sqlite [--project <dir>] [--report]  (one-time import of all of a pre-PostgreSQL workspace's nodevas.db, accounts and runners included; only for a file you know is your own)")
 	fmt.Fprintln(os.Stderr,
 		"       nodevas setup-agent [--agents claude,codex,gemini,opencode,antigravity] [--remove] [--dry-run] [--server url] [--project <name>] [--actor <name>]")
 	fmt.Fprintln(os.Stderr,

@@ -32,6 +32,9 @@ func TestARunsAskReachesItsTimeline(t *testing.T) {
 	in := agents.AskInput{
 		Project: root, SessionID: "r1", SessionName: "app-claude-r1", ActorID: "local", Agent: "claude",
 		Kind: agents.AskKindPermission, Tool: "Edit", ToolInput: `{"file_path":"a.go"}`,
+		// Its relay found the file in the run's worktree: an allow for the
+		// run covers the next such Edit.
+		ToolPathInWorktree: true,
 	}
 	done := make(chan agents.Ask, 1)
 	go func() {

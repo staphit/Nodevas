@@ -33,6 +33,16 @@ func (s Status) explicit() bool {
 	return ValidStatus(s)
 }
 
+// CustomStatusPrefix starts every project- or workspace-defined lifecycle
+// state, which keeps them apart from the built-in ones above.
+const CustomStatusPrefix = "custom-status-"
+
+// IsCustomStatusID reports whether id names a custom lifecycle state rather
+// than a built-in one.
+func IsCustomStatusID(id string) bool {
+	return strings.HasPrefix(id, CustomStatusPrefix) && len(id) > len(CustomStatusPrefix)
+}
+
 // ValidStatus reports whether s can be written as a lifecycle event.
 // Locked is decode-only; ready is the user-visible "not started" state.
 func ValidStatus(s Status) bool {
@@ -41,9 +51,7 @@ func ValidStatus(s Status) bool {
 		StatusFailed, StatusDeprecated:
 		return true
 	}
-	const customPrefix = "custom-status-"
-	return strings.HasPrefix(string(s), customPrefix) &&
-		len(strings.TrimPrefix(string(s), customPrefix)) > 0
+	return IsCustomStatusID(string(s))
 }
 
 // CanTransition accepts every user-visible state. Status changes are an

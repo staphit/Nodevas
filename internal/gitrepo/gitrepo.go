@@ -9,7 +9,8 @@
 // Every command runs isolated from the machine's git setup. No system or
 // global config is read (so no signing, no hooks, no credential helpers
 // from there), hooks are off, nothing prompts, and pathspecs are literal.
-// The repository's own config is Nodevas's alone.
+// The repository's own config is Nodevas's alone: .vised/git comes with the
+// project folder, so before every command it is put back (state.go).
 package gitrepo
 
 import (
@@ -71,6 +72,8 @@ type Commit struct {
 type Repo struct {
 	gitDir   string
 	workTree string
+	// config is the repository config Nodevas keeps (ownConfig).
+	config string
 }
 
 var (
@@ -150,7 +153,7 @@ func noHooksPath() string {
 }
 
 // Open opens the repository of the project folder workTree, creating it on
-// first use.
+// first use. What is already in .vised/git is not trusted (state.go).
 func Open(ctx context.Context, workTree string) (*Repo, error) {
 	if !Available() {
 		return nil, ErrUnavailable
@@ -160,34 +163,33 @@ func Open(ctx context.Context, workTree string) (*Repo, error) {
 		return nil, err
 	}
 	r := &Repo{gitDir: filepath.Join(abs, filepath.FromSlash(Dir)), workTree: abs}
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return nil, err
+	}
+	if err := ownDir(filepath.Dir(r.gitDir), ".vised"); err != nil {
+		return nil, err
+	}
+	if err := ownDir(r.gitDir, Dir); err != nil {
+		return nil, err
+	}
+	if r.config, err = ownConfig(r.gitDir); err != nil {
+		return nil, err
+	}
+	if err := r.secure(); err != nil {
+		return nil, err
+	}
 	if _, err := os.Stat(filepath.Join(r.gitDir, "HEAD")); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		if err := os.MkdirAll(r.gitDir, 0o755); err != nil {
+		// No template: its sample hooks, description and exclude list are of
+		// no use here, and git copies them into whatever folder it finds.
+		if _, err := r.run(ctx, nil, nil, "init", "--quiet", "--template=", "--initial-branch=main"); err != nil {
 			return nil, err
 		}
-		if _, err := r.run(ctx, nil, nil, "init", "--quiet", "--initial-branch=main"); err != nil {
-			return nil, err
-		}
-	}
-	// A project folder can sit inside the user's own repository, where the
-	// object store would show up as thousands of untracked files and go in
-	// with the next `git add -A`. A .gitignore of "*" in .vised/ makes any
-	// enclosing repository ignore the whole folder; this repository
-	// excludes .vised/ on its own.
-	selfIgnore := filepath.Join(abs, ".vised", ".gitignore")
-	if _, err := os.Stat(selfIgnore); errors.Is(err, os.ErrNotExist) {
-		if err := os.WriteFile(selfIgnore, []byte("# Written by Nodevas: .vised/ is its own state, not your repository's.\n*\n"), 0o644); err != nil {
-			return nil, err
-		}
-	}
-	excludeFile := filepath.Join(r.gitDir, "info", "exclude")
-	if current, err := os.ReadFile(excludeFile); err != nil || string(current) != exclude {
-		if err := os.MkdirAll(filepath.Dir(excludeFile), 0o755); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(excludeFile, []byte(exclude), 0o644); err != nil {
+		// git init adds settings of its own (core.worktree among them);
+		// Nodevas's config goes back now rather than at the next command.
+		if err := r.secure(); err != nil {
 			return nil, err
 		}
 	}
@@ -232,6 +234,11 @@ func (r *Repo) env(extra []string) []string {
 // run is git with the isolation overrides; command-line -c wins over the
 // repository's config.
 func (r *Repo) run(ctx context.Context, stdin []byte, env []string, args ...string) ([]byte, error) {
+	// Every time, not only on Open: a pull in the checkout around the
+	// project can replace .vised/git's files while the hub keeps it open.
+	if err := r.secure(); err != nil {
+		return nil, err
+	}
 	full := append([]string{
 		"-c", "core.hooksPath=" + noHooksPath(),
 		"-c", "core.fsmonitor=false",

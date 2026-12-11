@@ -421,6 +421,11 @@ func (a *SessionAuth) allowOTPForAddress(key string) bool {
 	if last, ok := a.lastOTPRequest[key]; ok && now.Sub(last) < otpResendCooldown {
 		return false
 	}
+	// Whoever asks for a sign-in passcode spends the address's budget, so a
+	// stranger who spends the hour's twelve also keeps its owner from signing
+	// in until the oldest is an hour old. That is the price of the cap, and
+	// README's Known limits says so; sessions already open, and their
+	// step-up budget ("stepup:" keys), are not touched.
 	if !a.chargeLocked([]rateCharge{
 		{key: "otp-user:" + key, window: otpRequestWindow, limit: otpRequestLimit},
 		{key: "otp-user-hour:" + key, window: otpDailyWindow, limit: otpDailyLimit},

@@ -118,6 +118,11 @@ type ClaimInfo struct {
 	NodeID string
 	Title  string
 	Owner  string
+	// Actor is the account that took the claim on a hub with accounts.
+	// Owner is only the name it was taken under, which any member may
+	// choose; Actor is empty on a standalone hub, where every claim is the
+	// one person's, and for a claim taken before the hub kept it.
+	Actor string
 }
 
 // Heartbeat updates or registers an agent session.

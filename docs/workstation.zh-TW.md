@@ -23,10 +23,12 @@ server（**hub**）負責顯示看板、run 與改動，但從不啟動任何程
   - **共用的電腦**：單人版信任所有能使用這台電腦的人。同一台電腦上的其他使用者帳號可以透過 loopback 開啟 app，而 run 會直接開始，所以它能以你的身分啟動 agent。請只在你一個人使用的電腦上用單人版；共用的電腦請改用有帳號的團隊 hub。那道防線也不是沙箱：這台電腦上任何沒有被沙箱限制的程式（包括可以執行任何指令的 agent）都能以你的身分回答它。
   - **團隊 hub**：run 需要你在 runner 所在的電腦上、在它的終端機同意；hub 只顯示「等待在某台電腦上核准」與原因。hub 永遠不會核准 run，所以被入侵的 hub 無法在那裡啟動 run；hub 所說的「誰開始了這個 run」只會顯示，從不採信。遠端派工需要 step-up passcode，加上你在 runner 上設定的 auto-accept 白名單。
   - 遠端 merge 預設關閉，要自己打開。
-  - 審查、拆解與評審（目標 QA 與檢查清單檢查）一律唯讀，而且不載入 repo 自帶的 agent 設定；Claude Code 在這些 run 裡也不能用 WebFetch、WebSearch 或 Monitor。
+  - 審查、拆解與評審（目標 QA 與檢查清單檢查）一律唯讀，而且不載入 repo 自帶的 agent 設定；Claude Code 在這些 run 裡也不能用 WebFetch、WebSearch 或 Monitor。它們只在背景執行：以互動模式送來的，runner 會拒絕，因為在 agent 終端機打字的人可以核准超出唯讀的動作。
   - run 新增或修改的 agent 設定（`.claude/settings.json`、`.mcp.json`、`.codex/`、`.gemini/`、`opencode.json` 等）不會進它的 commit，worktree 會保留下來，讓你自己決定要不要 commit。`nodevas runner status` 會列出保留的 worktree；`nodevas runner prune-kept [--dry-run]` 移除只剩被擋下設定的那些（分支保留）；不會自動移除。讀寫這份清單時會加鎖（runner 資料夾裡的 `kept-worktrees.lock`），所以 `prune-kept` 或共用同一個資料夾的另一個 runner，不會弄丟 run 剛保留的 worktree。
   - headless run 的權限提示一律拒絕，除非你[轉給 Nodevas](#權限提示預設關閉)；自動接受的 run 只有在打開 `allow-shell` 時才會轉送。
   - 專案總管的 **檔案** 分頁只讓你本人唯讀瀏覽你 runner 上的 repo，並隱藏看起來像祕密的檔案（`.env`、金鑰、`.ssh`、憑證）。執行 `nodevas runner set repoBrowse off` 並重啟 runner 即可關閉。
+  - hub 會收到每個 repo 的名稱、資料夾與 origin 網址；網址裡 clone 時可能帶的使用者名稱、密碼或 token（`https://user:token@host/…`）會先拿掉。
+  - **打開看看** 會從你自己的電腦開啟 run 做出的網頁，並放在沙箱裡：它的腳本可以執行，但拿不到 cookie 或瀏覽器儲存空間，所以讀不到也改不了這台電腦上其他網頁 app 的 cookie。網頁想把資料存在瀏覽器（`localStorage`、cookie）時會直接出錯，所以這種網頁在這裡可能無法正常運作。
   - run 的 **工作區**（它的 worktree、分支與變更）只有你本人能瀏覽、在本機合併或捨棄，管理員與 agent 都不行；見 [Agent 工作區](#agent-工作區)。執行 `nodevas runner set workspaceActions false` 並重啟 runner，即可關閉合併與捨棄。
   - **全域 agent** 只能在你自己的 runner、已登記的 repo 裡啟動，沒有看板；除非你要求開 PR，分支都留在 runner 上。見[全域 agent](#全域-agent)。執行 `nodevas runner set globalRuns off` 並重啟 runner，即可拒絕全域 agent。
   - hub 放在 Cloudflare Access 後面，runner 用 service token 連線。
@@ -60,7 +62,7 @@ Codex、Gemini CLI 與 `opencode run` 無法轉送權限提示；互動 run 則�
 只有 runner 的主人可以回覆權限提示，回覆的地方和其他提問相同：
 
 - **允許**：只限這一次呼叫。
-- **本次執行剩餘期間一律允許 *工具***：這次 run 之後呼叫同一個工具都不再詢問。shell 指令的按鈕是 **本次執行剩餘期間一律允許這條完全相同的指令**，只涵蓋那一條指令。輸入超過 4 KB 被截斷時，兩者都不提供。
+- **本次執行剩餘期間一律允許 *工具***：這次 run 之後呼叫同一個工具都不再詢問。只有讀取、搜尋或抓取網頁的工具（Read、Grep、WebFetch 等）會整個工具一律允許。shell 指令（包括 Claude Code 的 Monitor 和 PowerShell）的按鈕是 **本次執行剩餘期間一律允許這條完全相同的指令**，只涵蓋那一條指令；Nodevas 不認得的工具則是 **本次執行剩餘期間一律允許這個完全相同的操作**。改檔案的工具（Write、Edit、MultiEdit、NotebookEdit）是 **本次執行剩餘期間，在這次執行自己的副本裡一律允許 *工具***：只涵蓋這次 run 的 worktree 裡（依 runner 上實際解析的路徑）的檔案；其他地方的檔案，或 `.git/…`、`.claude/…` 這類隱藏檔案，每次都還是會詢問，而且只能允許一次。輸入超過 4 KB 被截斷時，以上都不提供。
 - **拒絕**。
 
 網頁上的權限提示沒有備註欄。沒人回覆的權限提示 5 分鐘後視同拒絕；run 結束時，尚未回覆的權限提示會失效。
@@ -134,7 +136,7 @@ verify 工作不執行 agent 也不呼叫模型，但它會以你的身分、在
 開啟 **合併已核可的 PR** 後，任務的 PR 核可且檢查通過時，自動推進會由你的 runner 以你的 `gh` 登入合併。這需要人工審查（**由誰核可 PR** 選 **由人審查** 或 **先 agent 共識，再由人審查**），除非另外開啟 **不經人工審查就合併**。沒有人工審查時，符合下列任一情況的 PR 會等你處理（「未經你核可不會合併：…」；按 **核可** 合併，或 **要求修改**）：
 
 - 動到敏感路徑（見下方）；原因最多列出 8 個；
-- 讀不到它變更的檔案、runner 沒有回報任何檔案，或變更了 2000 個以上的檔案；
+- 讀不到它變更的檔案、runner 沒有回報任何檔案、已完成或已開 PR 的 run 在 hub 上沒有變更檔案的回報，或 runner 無法列出全部變更的檔案：2000 個以上、清單太長無法送出、路徑超過 1024 位元組，或有 commit 卻沒列出任何檔案（比 hub 舊的 runner 為了送出而縮短清單時不會告知，也會把過長的路徑截短，請和 hub 一起更新 runner）；
 - PR 的 head 不是自動推進自己的 run 做出的 commit，或不知道是哪個 run 開了這個 PR。
 
 路徑中任一資料夾或檔案本身的名稱是下列之一時，就是敏感路徑：`.github`、`.gitlab`、`.circleci`、`.buildkite`、`.husky`、`.devcontainer`、`.claude`、`.cursor`、`.vscode`、`scripts`、`.codex`、`.gemini`、`.agents`、`_agents`、`.agent`、`.opencode`。下列檔案不論在哪個資料夾，都依檔名視為敏感：
@@ -152,7 +154,7 @@ verify 工作不執行 agent 也不呼叫模型，但它會以你的身分、在
 - Ruby、PHP、JVM 與 .NET：`Gemfile`、`Gemfile.lock`、`composer.json`、`composer.lock`、`pom.xml`、`build.gradle`、`build.gradle.kts`、`settings.gradle`、`settings.gradle.kts`、`gradle-wrapper.properties`、`NuGet.config`、`Directory.Build.props`、`Directory.Build.targets`、`packages.lock.json`；
 - 測試執行器，名稱開頭為：`vitest.config.`、`vitest.workspace.`、`vite.config.`、`jest.config.`、`playwright.config.`、`cypress.config.`、`karma.conf.`、`.mocharc`、`phpunit.xml`。
 
-名稱比對不分大小寫，改名時新舊路徑都會檢查。分段管線的 diff 檢查也用同一份清單：執行者動到這些路徑時，需要審查者核可；階段裡沒有審查者時，則需要人工核可。
+名稱比對不分大小寫，Mac 或 Windows 檔案系統當成同一個字母的相似字母（例如把 `ſ` 當成 `s`）也算在內；改名時新舊路徑都會檢查。分段管線的 diff 檢查也用同一份清單：執行者動到這些路徑時，需要審查者核可；階段裡沒有審查者時，則需要人工核可。runner 無法列出或沒有回報執行者全部變更的檔案時也一樣：這種變更不會因為改動行數少而跳過審查，前一輪的核可也不會沿用。測試者那一輪若無法列出全部變更的檔案，就和動到測試以外的檔案一樣判為失敗。
 
 ## Agent 表現
 
@@ -176,7 +178,7 @@ https://github.com/user-attachments/assets/ab98a136-677c-473e-9f94-45a330ec74e6
 
 在節點面板按目標的 **自動推進** 按鈕，就會在工作站開啟。目標拆成任務後，每個任務依序實作、跑 CI、由其他模型審查與修改，最後等你審查。
 
-需求中途可以改。直接跟 Copilot 說要怎麼改：它會暫停這個目標的自動推進、把變更記在目標的 **Revisions** 底下，再由一次重新規劃重新評估任務：已完成的保留、過時的略過（保留歷史）、進行中的只標記、需要的新任務會加入。規劃期間按鈕顯示 **修訂中…**。結束後 Copilot 會告訴你保留、修改、略過與新增了哪些，並問要不要恢復推進；你說好之前不會恢復。詳見 [COPILOT.md](../COPILOT.md#revising-a-goal-mid-way)。
+需求中途可以改。直接跟 Copilot 說要怎麼改：它會暫停這個目標的自動推進、把變更記在目標的 **Revisions** 底下，再由一次重新規劃重新評估任務：已完成的保留、過時的略過（保留歷史）、進行中的只標記、需要的新任務會加入。審查、決策或只限人處理的步驟，重新規劃不會略過或修改，只會標記出來交給你決定。規劃期間按鈕顯示 **修訂中…**。結束後 Copilot 會告訴你保留、修改、略過與新增了哪些，並問要不要恢復推進；你說好之前不會恢復。詳見 [COPILOT.md](../COPILOT.md#revising-a-goal-mid-way)。
 
 https://github.com/user-attachments/assets/dbbfbb85-5ddd-484d-a669-4582c849ab5b
 

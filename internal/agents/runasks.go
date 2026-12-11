@@ -181,12 +181,18 @@ func inputPreview(input string) string {
 // previewLine is s with its whitespace runs made single spaces, cut to
 // RunAskPreviewRunes characters (an ellipsis included).
 func previewLine(s string) string {
+	return oneLine(s, RunAskPreviewRunes)
+}
+
+// oneLine is s with its whitespace runs made single spaces, cut to max
+// characters (an ellipsis included).
+func oneLine(s string, max int) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if utf8.RuneCountInString(s) <= RunAskPreviewRunes {
+	if utf8.RuneCountInString(s) <= max {
 		return s
 	}
 	runes := []rune(s)
-	return strings.TrimRight(string(runes[:RunAskPreviewRunes-1]), " ") + "…"
+	return strings.TrimRight(string(runes[:max-1]), " ") + "…"
 }
 
 // ExpireRunAsks expires the asks of run runID in project still waiting, now

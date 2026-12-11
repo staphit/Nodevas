@@ -3,13 +3,12 @@ package agents
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -17,6 +16,10 @@ const (
 	maxMessagesPerMinute    = 20
 	maxConsecutiveAgentTurn = 12
 	MaxInboxWait            = 10 * time.Minute
+
+	// maxAddressBytes is the longest address that can name anything:
+	// "repo:" and a repo as long as a heartbeat keeps one.
+	maxAddressBytes = len("repo:") + maxSessionFieldBytes
 
 	// A message is delivered (in its recipient's inbox), held (waiting for a
 	// person to approve it, because the recipient session holds its inbound
@@ -82,37 +85,6 @@ func (m Message) claimsHubNotice() bool {
 	return strings.EqualFold(m.SenderAgent, HumanAgent) && !strings.EqualFold(m.SenderSession, WebSession)
 }
 
-// trustMarker matches the opening of a <nodevas-...> tag, or its closing,
-// as the text an agent reads mail in wraps it (<nodevas-message>,
-// <nodevas-approval ... verified>), in the spellings a model still reads as
-// one: any case, lookalike brackets and slashes, fullwidth letters, and
-// spaces or invisible (zero-width, combining) characters anywhere up to the
-// end of "nodevas".
-var trustMarker = func() *regexp.Regexp {
-	const gap = `[\s\v\p{Z}\p{Cf}\p{Mn}]*`
-	var b strings.Builder
-	b.WriteString(`(?i)[<\x{FF1C}\x{FE64}\x{2039}\x{2329}\x{3008}\x{27E8}][\s\v\p{Z}\p{Cf}\p{Mn}/\x{FF0F}\x{2044}\x{2215}]*`)
-	for i, c := range "nodevas" {
-		if i > 0 {
-			b.WriteString(gap)
-		}
-		// The letter, or its fullwidth form (any case, as (?i) folds).
-		fmt.Fprintf(&b, `[%c\x{%X}]`, c, c-'a'+0xFF41)
-	}
-	return regexp.MustCompile(b.String())
-}()
-
-// EscapeTrustMarkers neutralizes the <nodevas-...> tags in s, so text a
-// sender wrote can neither close the envelope it is read in nor forge one of
-// the hub's (as </handoff-note is escaped in a handoff): the bracket that
-// opens one becomes "&lt;".
-func EscapeTrustMarkers(s string) string {
-	return trustMarker.ReplaceAllStringFunc(s, func(m string) string {
-		_, size := utf8.DecodeRuneInString(m)
-		return "&lt;" + m[size:]
-	})
-}
-
 // SendInput describes an outbound message from an agent session or human.
 type SendInput struct {
 	Project       string
@@ -132,9 +104,14 @@ type SendInput struct {
 	FromRun bool
 
 	// system marks the hub's own notices (a late ask_user answer, a verified
-	// approval): they carry a decision a person already made, so a hold that
-	// asks a person again would only ask the same question twice.
+	// approval): they carry a decision a person already made.
 	system bool
+	// passHold sends a system notice past its recipient's hold, and past
+	// the hold on mail from a run: the person the hold answers to (or an
+	// administrator) made the decision it carries, so asking them again
+	// would only ask the same question twice. A decision another account
+	// made is held like any peer's mail.
+	passHold bool
 	// recipientActor, on a system notice, is the account it is for, whoever
 	// answers to the address now: the asker of a late answer.
 	recipientActor string
@@ -161,6 +138,11 @@ func (h *Hub) Send(ctx context.Context, in SendInput) (SendResult, error) {
 	body := strings.TrimSpace(in.Body)
 	if to == "" {
 		return SendResult{}, fmt.Errorf("%w: 'to' address is required", ErrInvalid)
+	}
+	// Nothing longer names a session, an account, a repo or a node, and an
+	// address that names no session is stored as the recipient of its copy.
+	if len(to) > maxAddressBytes {
+		return SendResult{}, fmt.Errorf("%w: 'to' address exceeds %d bytes", ErrInvalid, maxAddressBytes)
 	}
 	files, err := prepareFiles(in.Files)
 	if err != nil {
@@ -193,7 +175,10 @@ func (h *Hub) Send(ctx context.Context, in SendInput) (SendResult, error) {
 			senderSession = shortActor(senderActor)
 		}
 	}
-	senderAgent := strings.TrimSpace(in.SenderAgent)
+	// An agent kind, as a heartbeat reports one (Touch): it is stored with
+	// every copy and shown as the sender's agent, so it is cut like a name
+	// and is no place for markup or look-alike letters.
+	senderAgent := capName(sanitizeToken(in.SenderAgent))
 	if senderAgent == "" {
 		if in.IsHuman {
 			senderAgent = HumanAgent
@@ -209,12 +194,17 @@ func (h *Hub) Send(ctx context.Context, in SendInput) (SendResult, error) {
 		return SendResult{}, fmt.Errorf("%w: only a person sends as %q or from %q", ErrRefused, HumanAgent, WebSession)
 	}
 
-	replyTo := strings.TrimSpace(in.ReplyTo)
+	// A reply names the message it answers by the id Send gave it. Anything
+	// else, or an id no message in this project has, answers nothing, and
+	// is not stored with every copy for every listing to load.
+	replyTo := messageID(in.ReplyTo)
 	threadID := ""
 	nodeID := agentNodeID(in.NodeID)
 	if replyTo != "" {
 		parent, err := h.getMessageByID(ctx, project, replyTo)
-		if err == nil {
+		if err != nil {
+			replyTo = ""
+		} else {
 			threadID = parent.ThreadID
 			if threadID == "" {
 				threadID = parent.ID
@@ -244,7 +234,7 @@ func (h *Hub) Send(ctx context.Context, in SendInput) (SendResult, error) {
 		s := h.sessionByNameLocked(project, recipient)
 		if s != nil {
 			recipientActor[recipient] = s.ActorID
-			held[recipient] = s.Inbound == InboundHold && !in.system
+			held[recipient] = s.Inbound == InboundHold && !(in.system && in.passHold)
 		} else if actor, _, ok := strings.Cut(recipient, "/"); ok {
 			// An <actor>/<name> address no session of that actor answers
 			// to (resolveRecipients): the mail waits for that account.
@@ -255,7 +245,7 @@ func (h *Hub) Send(ctx context.Context, in SendInput) (SendResult, error) {
 		}
 		// A run (which reads attacker-controllable content) does not reach a
 		// person's session, or an address no session holds, unasked.
-		if in.FromRun && !in.system && (s == nil || !s.Run) {
+		if in.FromRun && !(in.system && in.passHold) && (s == nil || !s.Run) {
 			held[recipient] = true
 		}
 	}
@@ -426,15 +416,36 @@ func (h *Hub) resolveRecipients(project, to string, claims []ClaimInfo) ([]strin
 		}
 	case strings.HasPrefix(lowerTo, "node:"):
 		nodeID := strings.TrimSpace(to[len("node:"):])
+		// Who holds a node is for its live claim to say, never a session's
+		// own report: any member may heartbeat any node id, and mail to the
+		// node, files and all, is for its holder.
+		var holders []ClaimInfo
+		for _, c := range claims {
+			if strings.EqualFold(c.NodeID, nodeID) && strings.TrimSpace(c.Owner) != "" {
+				holders = append(holders, c)
+			}
+		}
 		for _, s := range sessions {
-			if strings.EqualFold(s.NodeID, nodeID) {
-				add(s.Name, s.Online)
+			if !strings.EqualFold(s.NodeID, nodeID) {
+				continue
+			}
+			for _, c := range holders {
+				if c.heldBy(s) {
+					add(s.Name, s.Online)
+					break
+				}
 			}
 		}
 		if len(matched) == 0 {
-			for _, c := range claims {
-				if strings.EqualFold(c.NodeID, nodeID) && c.Owner != "" {
-					add(strings.TrimPrefix(c.Owner, "mcp:"), false)
+			for _, c := range holders {
+				name := strings.TrimPrefix(strings.TrimSpace(c.Owner), "mcp:")
+				if c.Actor != "" {
+					// It waits for the account that took the node (Send
+					// stamps it), not for whichever session goes by the
+					// name the claim was taken under.
+					add(shortActor(c.Actor)+"/"+name, false)
+				} else {
+					add(name, false)
 				}
 			}
 		}
@@ -450,7 +461,10 @@ func (h *Hub) resolveRecipients(project, to string, claims []ClaimInfo) ([]strin
 			targetName = parts[1]
 		}
 		for _, s := range sessions {
-			nameMatch := strings.EqualFold(s.Name, targetName) || strings.EqualFold(s.ID, lowerTo)
+			// By name only. A session ID is whatever its client chose, so
+			// another account's session could take the very name of yours
+			// as its ID, and with it a copy of your mail and its files.
+			nameMatch := strings.EqualFold(s.Name, targetName)
 			actorMatch := targetActor == "" ||
 				strings.EqualFold(shortActor(s.ActorID), targetActor) ||
 				strings.EqualFold(s.ActorID, targetActor)
@@ -472,6 +486,34 @@ func (h *Hub) resolveRecipients(project, to string, claims []ClaimInfo) ([]strin
 		}
 	}
 	return matched, online, nil
+}
+
+// heldBy reports whether c is s's claim. On a hub with accounts the account
+// that took it decides, whatever name it was taken under; otherwise (a
+// standalone hub, or a claim from before the hub kept the account) its owner
+// is s's name or actor, as `nodevas mcp` claims under --actor.
+func (c ClaimInfo) heldBy(s Session) bool {
+	if c.Actor != "" {
+		return sameActor(c.Actor, s.ActorID)
+	}
+	owner := strings.ToLower(strings.TrimSpace(c.Owner))
+	short := strings.TrimPrefix(owner, "mcp:")
+	name := strings.ToLower(s.Name)
+	return owner == name || short == name ||
+		owner == strings.ToLower(strings.TrimSpace(s.ActorID)) || short == strings.ToLower(shortActor(s.ActorID))
+}
+
+// messageID is raw as a message id, the 32 hex digits newID gives one, or ""
+// when it is not one.
+func messageID(raw string) string {
+	id := strings.ToLower(strings.TrimSpace(raw))
+	if len(id) != 32 {
+		return ""
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		return ""
+	}
+	return id
 }
 
 // messageColumns is every agent_messages column a Message is read from, in

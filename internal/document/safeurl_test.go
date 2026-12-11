@@ -62,7 +62,10 @@ func TestSafeURL(t *testing.T) {
 		{"unknown scheme", "foo:bar", ""},
 		{"file scheme", "file:///etc/passwd", ""},
 		{"numeric scheme", "1foo:bar", ""},
-		{"protocol relative stays", "//example.com/a.png", "//example.com/a.png"},
+		// A network-path reference would inherit file: from an export opened
+		// from disk (a UNC path on Windows), so it is pinned to https.
+		{"protocol relative becomes https", "//example.com/a.png", "https://example.com/a.png"},
+		{"unc path", `\\example.com\share\a.png`, ""},
 
 		// Degenerate input.
 		{"empty", "", ""},

@@ -47,11 +47,21 @@ func (o *Orchestrator) mergeHold(ctx context.Context, obs observation) string {
 			return "its changed files cannot be read: " + err.Error()
 		}
 		if ch == nil {
+			// A run that succeeded always reports, even "nothing changed",
+			// and one with a PR pushed something: its report was refused or
+			// lost. A later revise lists only what it added, so the files
+			// under it would go unchecked.
+			if r.Status == runnerwire.RunSucceeded || r.PRURL != "" {
+				return "a run's changed files never reached the hub, so they cannot all be checked"
+			}
 			continue
 		}
 		reported = true
-		if len(ch.Files) >= runnerwire.MaxChangedFiles {
-			return "it changes too many files to check"
+		// A sensitive path its runner did not list (cut at MaxChangedFiles
+		// or to fit the message, which an agent can force by padding its
+		// change) would not be seen below.
+		if ch.FilesIncomplete() {
+			return "its runner could not list every file it changed, so they cannot all be checked"
 		}
 		if ch.Commit != "" {
 			commits[ch.Commit] = true

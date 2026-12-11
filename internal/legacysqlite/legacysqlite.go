@@ -14,6 +14,20 @@
 // rows and the legacy_imports marker commit in one transaction; then the file
 // and its -wal/-shm sidecars are renamed *.imported, never deleted.
 //
+// Serve's import (MaybeImport) takes the file's content only. A workspace
+// folder is as likely cloned, downloaded or synced as the notes in it, so the
+// file in it can be anyone's, and whoever wrote it would choose whom the hub
+// trusts: it leaves out sign-ins, runners and their tokens, two-factor
+// secrets, project roles and every setting but a person's chosen project
+// (copilot.settings names the copilot's endpoint, key source and bypass),
+// leaves out what no SQLite release wrote, and ends work that was under way.
+// Those choices are made in Go and PostgreSQL, never by a query on the file,
+// since its author also decides what its tables return. A file that holds
+// accounts, a team hub's, it does not import at all, nor one whose schema
+// holds a view, a trigger or a virtual table no release wrote. The import by
+// hand (MaybeImportAll, Import: `nodevas db import-sqlite`) takes everything,
+// for a file the person running it knows is their own.
+//
 // The file itself is never opened: it (and its WAL, which can hold rows not
 // yet checkpointed into it) is copied to a temporary directory and the copy
 // is read, so the original stays byte for byte what it was.
@@ -34,6 +48,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -54,6 +69,14 @@ var (
 	// ErrTargetNotEmpty refuses an import into a database that already holds
 	// operational rows.
 	ErrTargetNotEmpty = errors.New("legacysqlite: the PostgreSQL database already holds data")
+	// ErrHasAccounts refuses serve's import of a file that holds accounts:
+	// a team hub's, whose sign-ins only the import by hand brings along.
+	ErrHasAccounts = errors.New("legacysqlite: the file holds accounts, which only `nodevas db import-sqlite` imports")
+	// ErrNotWrittenByARelease refuses serve's import of a file whose schema
+	// holds what no release wrote: a view, a trigger, or a virtual table
+	// other than search_fts. Only the import by hand takes it.
+	ErrNotWrittenByARelease = errors.New("legacysqlite: the file holds a view, trigger or virtual table that no Nodevas release wrote, " +
+		"so it was changed by hand; only `nodevas db import-sqlite` imports it")
 )
 
 // Tables is every operational table, parents before children: the import
@@ -122,6 +145,108 @@ type Result struct {
 	Skipped bool
 	// Counts is rows copied per table.
 	Counts map[string]int
+	// LeftOut is rows serve's import did not copy, per table; for settings,
+	// the keys it left out.
+	LeftOut map[string]int
+	// LeftOutColumns are columns no SQLite release had ("table.column") that
+	// the file holds and serve's import did not copy.
+	LeftOutColumns []string
+	// Stopped is rows serve's import ended, per table: work under way, and
+	// conversations in a mode that skips asking.
+	Stopped map[string]int
+}
+
+// scope is how much of a file an import takes.
+type scope int
+
+const (
+	// everything is the import by hand, for a file the person running it
+	// knows is their own.
+	everything scope = iota
+	// contentOnly is serve's import, of whatever file is in the workspace.
+	contentOnly
+)
+
+// trustTables are what serve's import leaves out whole: whoever wrote the
+// file would know their secrets or choose whom the hub trusts. Serve refuses
+// a file that has accounts, but that count is asked of the file, and the
+// file's author decides what each query returns (see releaseSchema), so
+// accounts are never copied either.
+var trustTables = map[string]bool{
+	"accounts":               true, // who may sign in, with which password
+	"sessions":               true, // sign-in tokens
+	"runners":                true, // machines that take jobs; the built-in one registers itself again
+	"runner_tokens":          true, // and the tokens they connect with
+	"account_totp":           true, // authenticator secrets
+	"account_recovery_codes": true, // recovery codes
+	"project_members":        true, // who may read or change a project
+}
+
+// newerTables and newerColumns are what PostgreSQL releases added after the
+// last SQLite one (0025): no file a release wrote holds them, so serve's
+// import leaves them at their defaults. Some carry trust: hub_notice marks
+// the hub's own notice of a person's decision, which agents read unescaped,
+// and auto_routing picks agents by itself. secfix_legacy_import_test.go
+// checks both lists against the 0025 fixture.
+var (
+	newerTables = map[string]bool{
+		"copilot_usage": true, "agent_session_actions": true, "run_evidence": true, "autopilot_qa_rounds": true,
+		"run_verdicts": true, "analytics_settings": true, "route_picks": true, "analytics_dismissed": true,
+		"run_workspace_actions": true, "account_preferences": true,
+	}
+	newerColumns = map[string][]string{
+		"runs": {"cost_usd", "cost_estimated", "cost_settled", "node_type", "acceptance_count", "workspace",
+			"workspace_commit", "is_global", "branch_slug", "no_pr", "origin", "decline_code", "draft", "failure_code"},
+		"agent_session_usage": {"run_id"},
+		"agent_asks": {"kind", "options", "answer", "run_id", "tool", "tool_input", "expires_at", "run_key",
+			"tool_input_truncated"},
+		"agent_messages":  {"hub_notice"},
+		"run_changes":     {"patch_pruned"},
+		"copilot_entries": {"data"},
+	}
+)
+
+// leaveOutSettings deletes, from the rows serve's import copied, every
+// setting but a person's chosen project (account.<id>.current_project; ! escapes
+// LIKE's _). SQLite releases also wrote copilot.settings, the copilot's
+// provider, endpoint, key source and whether bypassPermissions is allowed,
+// which would send the copilot's key and the boards to whoever wrote the
+// file; and a key no release reads today could be read by a later one. It
+// runs in PostgreSQL on the copied keys, not as a filter on the file: a view
+// in the file could show the filter one key and the copy another.
+const leaveOutSettings = `DELETE FROM settings WHERE key NOT LIKE 'account.%.current!_project' ESCAPE '!' RETURNING key`
+
+// stopNote is why serve's import ended a row.
+const stopNote = "stopped by the automatic import of this workspace's old SQLite database"
+
+// stampLayout is the runs store's timestamp (internal/runs).
+const stampLayout = "2006-01-02T15:04:05.000000Z07:00"
+
+// stops end what serve's import copied that would start or go on by itself:
+// the runners it ran on are left out, so it could never finish here, and a
+// hub that never ran it has no business resuming it (the autopilot resumes
+// live runs at start; a copilot follow-up writes to the board). Each row
+// ends in a status the hub's own code writes. A conversation goes back to
+// asking before every write. args gets the note, a timestamp and the time in
+// Unix milliseconds.
+var stops = []struct {
+	table, stmt string
+	args        func(note, stamp string, millis int64) []any
+}{
+	{"runs", `UPDATE runs SET status = 'cancelled', error = $1, retry_at = '', finished_at = $2
+WHERE status IN ('queued', 'offered', 'running')`, func(n, s string, _ int64) []any { return []any{n, s} }},
+	{"autopilot_runs", `UPDATE autopilot_runs SET status = 'cancelled', reason = $1, updated_at = $2, finished_at = $2
+WHERE status IN ('running', 'paused')`, func(n, s string, _ int64) []any { return []any{n, s} }},
+	{"run_pipelines", `UPDATE run_pipelines SET status = 'cancelled', reason = $1, updated_at = $2
+WHERE status = 'running'`, func(n, s string, _ int64) []any { return []any{n, s} }},
+	{"run_merges", `UPDATE run_merges SET status = 'expired', reason = $1, finished_at = $2
+WHERE status = 'pending'`, func(n, s string, _ int64) []any { return []any{n, s} }},
+	{"agent_asks", `UPDATE agent_asks SET status = 'expired', decided_at = $1
+WHERE status = 'pending'`, func(_, _ string, m int64) []any { return []any{m} }},
+	{"copilot_followups", `UPDATE copilot_followups SET status = 'dropped', delivered_at = $1
+WHERE status = 'pending'`, func(_, _ string, m int64) []any { return []any{m} }},
+	{"copilot_conversations", `UPDATE copilot_conversations SET mode = 'default'
+WHERE mode <> 'default'`, func(string, string, int64) []any { return nil }},
 }
 
 // TableReport compares one table between the file and the database.
@@ -163,10 +288,21 @@ func key(source string) string {
 	return source
 }
 
-// MaybeImport is serve's startup step: import the workspace's SQLite file if
-// there is one to import, retry a rename an earlier import could not finish,
-// and otherwise do nothing.
+// MaybeImport is serve's startup step: import the content of the
+// workspace's SQLite file if there is one to import (see the package
+// comment), retry a rename an earlier import could not finish, and otherwise
+// do nothing. A file that holds accounts is ErrHasAccounts.
 func MaybeImport(ctx context.Context, target *db.DB, root string) (Result, error) {
+	return maybeImport(ctx, target, root, contentOnly)
+}
+
+// MaybeImportAll is `nodevas db import-sqlite`: MaybeImport's steps, taking
+// all of the file.
+func MaybeImportAll(ctx context.Context, target *db.DB, root string) (Result, error) {
+	return maybeImport(ctx, target, root, everything)
+}
+
+func maybeImport(ctx context.Context, target *db.DB, root string, s scope) (Result, error) {
 	source := SourcePath(root)
 	result := Result{Source: source}
 	if !fileExists(source) {
@@ -200,7 +336,7 @@ func MaybeImport(ctx context.Context, target *db.DB, root string) (Result, error
 			slog.String("event.code", "db.legacy_sqlite_present"), slog.String("path", source))
 		return result, nil
 	}
-	imported, err := Import(ctx, target, source)
+	imported, err := importFile(ctx, target, source, s)
 	if err != nil {
 		return imported, err
 	}
@@ -446,9 +582,14 @@ func convert(value any, dataType string) (any, error) {
 	return strings.ReplaceAll(text(), "\x00", ""), nil
 }
 
-// Import copies source into target unconditionally of legacy_imports, but
-// refuses a non-empty target with ErrTargetNotEmpty.
+// Import copies all of source into target unconditionally of
+// legacy_imports, but refuses a non-empty target with ErrTargetNotEmpty. It
+// is the import by hand; serve imports through MaybeImport.
 func Import(ctx context.Context, target *db.DB, source string) (Result, error) {
+	return importFile(ctx, target, source, everything)
+}
+
+func importFile(ctx context.Context, target *db.DB, source string, s scope) (Result, error) {
 	result := Result{Source: source, Counts: map[string]int{}}
 	if !fileExists(source) {
 		return result, fmt.Errorf("legacysqlite: %s does not exist", source)
@@ -463,6 +604,22 @@ func Import(ctx context.Context, target *db.DB, source string) (Result, error) {
 	}
 	defer os.RemoveAll(dir)
 	defer handle.Close()
+	if s == contentOnly {
+		if err := releaseSchema(ctx, handle); err != nil {
+			return result, err
+		}
+		// Accounts decide who may sign in, with which password and second
+		// factor. Leaving them out would start a team hub with nobody who
+		// can sign in, in a database too full for the import by hand.
+		accounts, err := fileRows(ctx, handle, "accounts")
+		if err != nil {
+			return result, err
+		}
+		if accounts > 0 {
+			return result, fmt.Errorf("%w (%d)", ErrHasAccounts, accounts)
+		}
+		result.LeftOut, result.Stopped = map[string]int{}, map[string]int{}
+	}
 
 	tx, err := target.Writer().BeginTx(ctx, nil)
 	if err != nil {
@@ -486,8 +643,21 @@ func Import(ctx context.Context, target *db.DB, source string) (Result, error) {
 	if !empty {
 		return result, ErrTargetNotEmpty
 	}
+	var leftOutSettings []string
 	for _, table := range Tables {
-		n, err := copyTable(ctx, handle, tx, table)
+		var n int
+		var err error
+		switch {
+		case s == contentOnly && (trustTables[table] || newerTables[table]):
+			if n, err = fileRows(ctx, handle, table); err == nil && n > 0 {
+				result.LeftOut[table] = n
+			}
+			n = 0
+		case s == contentOnly:
+			n, err = copyContent(ctx, handle, tx, table, &result)
+		default:
+			n, err = copyTable(ctx, handle, tx, table, nil)
+		}
 		if err != nil {
 			return Result{Source: source}, fmt.Errorf("legacysqlite: import %s: %w", table, err)
 		}
@@ -497,6 +667,27 @@ func Import(ctx context.Context, target *db.DB, source string) (Result, error) {
 		if testHookAfterTable != nil {
 			if err := testHookAfterTable(table, tx); err != nil {
 				return Result{Source: source}, err
+			}
+		}
+	}
+	if s == contentOnly {
+		if leftOutSettings, err = deleteSettings(ctx, tx); err != nil {
+			return Result{Source: source}, fmt.Errorf("legacysqlite: leave out settings: %w", err)
+		}
+		if len(leftOutSettings) > 0 {
+			result.LeftOut["settings"] = len(leftOutSettings)
+			if result.Counts["settings"] -= len(leftOutSettings); result.Counts["settings"] <= 0 {
+				delete(result.Counts, "settings")
+			}
+		}
+		now := time.Now().UTC()
+		for _, stop := range stops {
+			done, err := tx.ExecContext(ctx, stop.stmt, stop.args(stopNote, now.Format(stampLayout), now.UnixMilli())...)
+			if err != nil {
+				return Result{Source: source}, fmt.Errorf("legacysqlite: stop %s: %w", stop.table, err)
+			}
+			if n, _ := done.RowsAffected(); n > 0 {
+				result.Stopped[stop.table] = int(n)
 			}
 		}
 	}
@@ -517,11 +708,111 @@ ON CONFLICT (source) DO UPDATE SET source_sha256 = excluded.source_sha256, statu
 	slog.Info("imported the legacy SQLite database",
 		slog.String("event.code", "db.legacy_sqlite_imported"), slog.String("path", source),
 		slog.Any("counts", result.Counts))
+	if len(result.LeftOut) > 0 || len(result.LeftOutColumns) > 0 || len(result.Stopped) > 0 {
+		if len(leftOutSettings) > 20 {
+			leftOutSettings = append(leftOutSettings[:20], fmt.Sprintf("… (%d more)", len(leftOutSettings)-20))
+		}
+		slog.Warn("the automatic import took the old database's content only: a file in a workspace folder can be anyone's, "+
+			"so it left out sign-ins, runners and the settings that decide whom this hub trusts, and stopped work that was under way. "+
+			"Choose the copilot's settings again in Settings if you had changed them; the built-in runner registers itself again",
+			slog.String("event.code", "db.legacy_sqlite_left_out"), slog.String("path", source),
+			slog.Any("left_out", result.LeftOut), slog.Any("settings", leftOutSettings),
+			slog.Any("columns", result.LeftOutColumns), slog.Any("stopped", result.Stopped))
+	}
 	return result, nil
 }
 
-// copyTable copies one table's rows and checks the count.
-func copyTable(ctx context.Context, handle *sql.DB, tx *sql.Tx, table string) (int, error) {
+// copyContent is copyTable for serve's import: the columns no SQLite release
+// had keep their defaults, and are listed in result when the file has them.
+func copyContent(ctx context.Context, handle *sql.DB, tx *sql.Tx, table string, result *Result) (int, error) {
+	present, err := sqliteColumns(handle, table)
+	if err != nil {
+		return 0, err
+	}
+	skip := map[string]bool{}
+	for _, column := range newerColumns[table] {
+		skip[column] = true
+		if present[column] {
+			result.LeftOutColumns = append(result.LeftOutColumns, table+"."+column)
+		}
+	}
+	return copyTable(ctx, handle, tx, table, skip)
+}
+
+// deleteSettings runs leaveOutSettings and returns the keys it deleted.
+func deleteSettings(ctx context.Context, tx *sql.Tx) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, leaveOutSettings)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys, rows.Err()
+}
+
+// releaseSchema refuses, with ErrNotWrittenByARelease, a file whose schema
+// holds a view, a trigger or a virtual table other than search_fts: no
+// release wrote one. A view runs its author's SQL anew in every query,
+// random() included, so the import's counts and its copy could each see
+// different rows (a virtual table can read one too); a trigger runs nothing
+// while the file is only read, but marks a file changed by hand as surely.
+// pragma_table_list reports what SQLite built from the schema, whatever
+// sqlite_master's type column says.
+func releaseSchema(ctx context.Context, handle *sql.DB) error {
+	rows, err := handle.QueryContext(ctx, `SELECT name, type FROM pragma_table_list WHERE schema = 'main' ORDER BY name`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var found []string
+	for rows.Next() {
+		var name, kind string
+		if err := rows.Scan(&name, &kind); err != nil {
+			return err
+		}
+		if kind == "view" || kind == "virtual" && name != "search_fts" {
+			found = append(found, kind+" "+name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var triggers int
+	if err := handle.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'trigger'`).Scan(&triggers); err != nil {
+		return err
+	}
+	if triggers > 0 {
+		found = append(found, fmt.Sprintf("%d triggers", triggers))
+	}
+	if len(found) > 0 {
+		return fmt.Errorf("%w (%s)", ErrNotWrittenByARelease, strings.Join(found, ", "))
+	}
+	return nil
+}
+
+// fileRows counts a table's rows in the file, 0 when the file predates the
+// table. It is only for a report or a refusal: nothing it counts is copied.
+func fileRows(ctx context.Context, handle *sql.DB, table string) (int, error) {
+	present, err := sqliteColumns(handle, table)
+	if err != nil || present == nil {
+		return 0, err
+	}
+	var n int
+	err = handle.QueryRowContext(ctx, `SELECT count(*) FROM `+quote(table)).Scan(&n)
+	return n, err
+}
+
+// copyTable copies one table's rows and checks the count. Columns in skip
+// keep their defaults.
+func copyTable(ctx context.Context, handle *sql.DB, tx *sql.Tx, table string, skip map[string]bool) (int, error) {
 	present, err := sqliteColumns(handle, table)
 	if err != nil {
 		return 0, err
@@ -538,6 +829,8 @@ func copyTable(ctx context.Context, handle *sql.DB, tx *sql.Tx, table string) (i
 	identity := false
 	for _, column := range columns {
 		switch {
+		case skip[column.name]:
+			continue // left at the column default
 		case present[column.name]:
 			selectList = append(selectList, quote(column.name))
 		case column.name == "rowid":

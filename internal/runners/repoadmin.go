@@ -209,7 +209,8 @@ func clampRepo(repo runnerwire.Repo) runnerwire.Repo {
 	repo.ID = clip(repo.ID, maxShortField)
 	repo.Name = clip(repo.Name, maxShortField)
 	repo.Path = clip(repo.Path, maxPathField)
-	repo.Remote = clip(repo.Remote, maxPathField)
+	// Without credentials an older runner may still send (publicRepos).
+	repo.Remote = clip(runnerwire.PublicRemote(repo.Remote), maxPathField)
 	return repo
 }
 

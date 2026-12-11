@@ -4,6 +4,8 @@ import (
 	"path"
 	"slices"
 	"strings"
+
+	"nodevas/internal/pathfold"
 )
 
 // sensitiveDirs are directories whose files change how code is built, tested
@@ -62,8 +64,11 @@ var testRunnerConfigs = []string{
 // test-runner files, scripts, git configuration, agent instructions and
 // agent config.
 // Shared by the staged pipeline's diff guard and the autopilot's merge hold.
+// Names are folded the way a case-insensitive file system folds them
+// (pathfold): a macOS checkout opens package.jſon, with a long s, as
+// package.json.
 func SensitivePath(p string) bool {
-	p = strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(p, "\\", "/"), "./"))
+	p = pathfold.Fold(strings.TrimPrefix(strings.ReplaceAll(p, "\\", "/"), "./"))
 	if p == "" {
 		return false
 	}

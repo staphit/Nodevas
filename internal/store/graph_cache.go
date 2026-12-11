@@ -28,6 +28,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -135,6 +136,9 @@ func (s *Store) currentGraphLocked() (*cachedGraph, error) {
 	g, err := engine.ParseGraph(data)
 	if err != nil {
 		return nil, graphUnreadable(data, err)
+	}
+	if dropped := dropUnusableStatusDefinitions(g); len(dropped) > 0 {
+		log.Printf("%s: ignoring lifecycle states that cannot be saved: %q", s.GraphPath(), dropped)
 	}
 	if err := ValidateGraphForStorage(g); err != nil {
 		return nil, graphUnreadable(data, err)

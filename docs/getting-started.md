@@ -9,7 +9,7 @@ Nodevas runs in one of two ways:
 
 ### Build and run
 
-Requirements: Go 1.26.10, Node.js 22 with npm, and Git.
+Requirements: Go 1.26.12, Node.js 22 with npm, and Git.
 
 ```bash
 git clone https://github.com/staphit/Nodevas.git

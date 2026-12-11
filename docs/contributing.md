@@ -45,6 +45,10 @@ npm --prefix web exec -- playwright install --with-deps chromium
 npm run e2e --prefix web
 ```
 
+## Runner security fixes
+
+A fix to the runner's own limits (what a hub, a repository or an agent can make it do on someone's PC) also moves `SECURITY_FLOOR` in `scripts/install.sh` to the day the fix merges, in UTC and in the form already there (`YYYY-MM-DDTHH:MM:SSZ`; it is compared as text). The installer does not let a hub's answer install a GitHub build made before that date without asking the person ([How the binary is checked](./install.md#how-the-binary-is-checked)), so a hub that was taken over cannot walk a runner back to a build without the fix. `scripts/install_test.sh` covers it.
+
 ## Demo videos
 
 `npm run demo:videos --prefix web` records the README's feature videos (dark theme, zoomed on each step, captioned) into `docs/videos/*.mp4`; it needs ffmpeg. GitHub plays a video in Markdown only from an attachment, so after re-recording, drag each MP4 into a GitHub comment box (don't post it), copy the `https://github.com/user-attachments/assets/…` URL it inserts, and put that URL on its own line where the video goes in `README*.md` or `docs/workstation*.md`.

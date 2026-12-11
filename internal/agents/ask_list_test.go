@@ -17,13 +17,13 @@ func TestListAsksKeepsEveryPendingAsk(t *testing.T) {
 			Project: "alpha", SessionID: "s1", SessionName: "api-claude", ActorID: "alice",
 			Kind: AskKindQuestion, Question: "Which port?",
 		}, 30*time.Second)
-		edit, done := startAsk(t, hub, shellIn("Edit", `{"file_path":"a.go"}`, "Edit a.go?"), 5*time.Second)
+		edit, done := startAsk(t, hub, secfixAgentAsksVouched(shellIn("Edit", `{"file_path":"a.go"}`, "Edit a.go?")), 5*time.Second)
 		if _, err := hub.AnswerWith(ctx, "alpha", edit.ID, AnswerInput{Decision: DecisionApproveRun}, alice); err != nil {
 			t.Fatal(err)
 		}
 		waitDecided(t, done)
 		for i := 0; i < 110; i++ {
-			if got, err := hub.CreateAndWait(ctx, shellIn("Edit", `{"file_path":"b.go"}`, "Edit b.go?"), time.Second); err != nil || got.Status != AskApproved {
+			if got, err := hub.CreateAndWait(ctx, secfixAgentAsksVouched(shellIn("Edit", `{"file_path":"b.go"}`, "Edit b.go?")), time.Second); err != nil || got.Status != AskApproved {
 				t.Fatalf("auto-allowed edit %d = %+v, %v", i, got, err)
 			}
 		}

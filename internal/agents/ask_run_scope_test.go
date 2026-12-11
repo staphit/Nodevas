@@ -18,7 +18,7 @@ func shellIn(tool, input, question string) AskInput {
 
 // "Allow for this run" on a shell tool allows that command again, never
 // every command: approving `git status` must not let `rm -rf ~` through.
-// Other tools stay allowed tool-wide for the run.
+// A file tool stays allowed for the run's worktree files.
 func TestApproveRunOnAShellToolCoversOnlyThatCommand(t *testing.T) {
 	eachHub(t, func(t *testing.T, hub *Hub) {
 		ctx := context.Background()
@@ -71,16 +71,20 @@ func TestApproveRunOnAShellToolCoversOnlyThatCommand(t *testing.T) {
 			}
 		}
 
-		// A file tool stays allowed for the whole run.
-		edit, done := startAsk(t, hub, shellIn("Edit", `{"file_path":"a.go"}`, "Edit a.go?"), 5*time.Second)
-		if edit.RunScope() != RunScopeTool {
-			t.Fatalf("Edit run scope = %q, want %q", edit.RunScope(), RunScopeTool)
+		// A file tool stays allowed for the run's worktree files.
+		in := shellIn("Edit", `{"file_path":"/w/a.go"}`, "Edit a.go?")
+		in.ToolPathInWorktree = true
+		edit, done := startAsk(t, hub, in, 5*time.Second)
+		if edit.RunScope() != RunScopeWorktree {
+			t.Fatalf("Edit run scope = %q, want %q", edit.RunScope(), RunScopeWorktree)
 		}
 		if _, err := hub.AnswerWith(ctx, "alpha", edit.ID, AnswerInput{Decision: DecisionApproveRun}, alice); err != nil {
 			t.Fatal(err)
 		}
 		waitDecided(t, done)
-		if again, err := hub.CreateAndWait(ctx, shellIn("Edit", `{"file_path":"b.go"}`, "Edit b.go?"), 5*time.Second); err != nil || again.Status != AskApproved {
+		in = shellIn("Edit", `{"file_path":"/w/b.go"}`, "Edit b.go?")
+		in.ToolPathInWorktree = true
+		if again, err := hub.CreateAndWait(ctx, in, 5*time.Second); err != nil || again.Status != AskApproved {
 			t.Fatalf("Edit of another file = %+v, %v; want allowed for this run", again, err)
 		}
 	})
@@ -144,7 +148,11 @@ func TestAskJSONNamesItsRunScope(t *testing.T) {
 		want string
 	}{
 		{Ask{Kind: AskKindPermission, Tool: "Bash", runKey: "cmd:abc"}, RunScopeCommand},
-		{Ask{Kind: AskKindPermission, Tool: "Edit"}, RunScopeTool},
+		{Ask{Kind: AskKindPermission, Tool: "Read"}, RunScopeTool},
+		{Ask{Kind: AskKindPermission, Tool: "Edit", runKey: "worktree"}, RunScopeWorktree},
+		{Ask{Kind: AskKindPermission, Tool: "RunScript", runKey: "call:abc"}, RunScopeCall},
+		// Stored before the hub keyed every tool but the read-only ones.
+		{Ask{Kind: AskKindPermission, Tool: "Edit"}, RunScopeOnce},
 		{Ask{Kind: AskKindPermission, Tool: "Bash", runKey: "once:x"}, RunScopeOnce},
 		{Ask{Kind: AskKindQuestion}, ""},
 	} {

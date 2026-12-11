@@ -8,7 +8,8 @@
 #
 # A fetched binary is checked against GitHub, never against the hub: the hub
 # only says which commit it runs, and that picks one of the builds GitHub
-# Actions published (see fetch_verified).
+# Actions published (see fetch_verified). It does not pick a build from before
+# the last runner security fix by itself (see SECURITY_FLOOR).
 #
 # Works in Git Bash / MSYS on Windows, on Linux and on macOS (bash 3.2 and
 # up). Re-running it is safe: every step checks what is already there.
@@ -40,7 +41,8 @@ binary (default: build from the checkout this script is in when Go 1.26+ is
 here, else fetch the build GitHub made of the commit the hub runs):
   --download               fetch the GitHub build even where Go could build one
   --commit <sha>           fetch the GitHub build of this commit (40 hex characters)
-                           instead of the hub's
+                           instead of the hub's; also the way to install, on purpose,
+                           a build from before the last runner security fix
   --binary <path>          use this nodevas binary instead of building one
   --from-source <dir>      build from this checkout; needs Go 1.26+
   --prefix <dir>           where to install it (default: ~/.local/bin)
@@ -231,13 +233,16 @@ unix() {
 	fi
 }
 
+# on_terminal: there is a person at a terminal to answer a question.
+on_terminal() { [ -t 0 ]; }
+
 confirm() {
 	local prompt="$1" answer
 	if [ "$YES" = 1 ] || [ "$DRY" = 1 ]; then
 		# A dry run asks nothing: run only shows what a yes would do.
 		return 0
 	fi
-	if [ ! -t 0 ]; then
+	if ! on_terminal; then
 		note "no terminal to ask \"$prompt\"; skipped (pass --yes to do it anyway)"
 		return 1
 	fi
@@ -299,17 +304,33 @@ status_field() {
 # ghcr.io lists for it over TLS (its SHA-256 is the layer's digest) and, when
 # gh is logged in here, against its GitHub build attestation. A hub that lies
 # can pick another genuine GitHub build, never a binary of its own.
+#
+# Genuine is not the same as safe: an old build is a real GitHub build, with a
+# valid attestation, that lacks every runner fix made since. So the hub's
+# answer never installs a build from before SECURITY_FLOOR by itself (see
+# allow_old_build).
 
 GITHUB_REPO="staphit/Nodevas"
 SIGNER_WORKFLOW="$GITHUB_REPO/.github/workflows/container.yml"
 REGISTRY="https://ghcr.io"
 CLI_REPOSITORY="staphit/nodevas-cli"
 
+# SECURITY_FLOOR is when the last fix to the runner's own limits (what a hub or
+# an agent can make it do on this PC) landed on master, in UTC. A GitHub build
+# made before it lacks that fix. Set it to the day the fix merges, in exactly
+# this form (it is compared as text), with every such fix: docs/contributing.md.
+SECURITY_FLOOR="2026-12-11T00:00:00Z"
+
 # BUILT is the binary step_binary installs. DOWNLOADED is 1 once it came from
-# GitHub; FETCHED_COMMIT is the commit the last fetch_verified got.
+# GitHub; FETCHED_COMMIT is the commit the last fetch_verified got, and
+# FETCHED_CREATED when GitHub made that build (empty when its manifest does
+# not say). HUB_DECLINED is a commit the hub asked for whose build was from
+# before SECURITY_FLOOR and was not installed.
 BUILT=""
 DOWNLOADED=0
 FETCHED_COMMIT=""
+FETCHED_CREATED=""
+HUB_DECLINED=""
 
 # is_commit: a full commit, 40 lowercase hex characters. Anything that came
 # from the hub or the registry passes it before it goes into a URL.
@@ -403,6 +424,60 @@ manifest_revision() {
 		sed 's/^"org.opencontainers.image.revision":"//; s/"$//' | exactly_one
 }
 
+# manifest_created prints when the artifact was pushed (the publishing
+# workflow stamps every push, as oras did by itself before it), only in the
+# one form SECURITY_FLOOR is compared with: UTC, to the second, ending in Z.
+# Any other form fails, and counts as unknown.
+manifest_created() {
+	tr -d ' \t\r\n' <"$1" |
+		grep -o '"org.opencontainers.image.created":"[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}T[0-9]\{2\}:[0-9]\{2\}:[0-9]\{2\}Z"' |
+		sed 's/^"org.opencontainers.image.created":"//; s/"$//' | exactly_one
+}
+
+# older_than_floor: a build made at this time is from before SECURITY_FLOOR.
+# One whose time is unknown counts as old too. Both sides are the same
+# fixed-width UTC form, so the order of the text is the order in time.
+older_than_floor() {
+	[ -z "$1" ] || [ "$1" \< "$SECURITY_FLOOR" ]
+}
+
+# warn_old_build says that the build just fetched (FETCHED_COMMIT) is from
+# before SECURITY_FLOOR. For a build nobody but GitHub or the person picked
+# (the latest one, or --commit): it is installed all the same.
+warn_old_build() {
+	warn "GitHub's build of $FETCHED_COMMIT (made ${FETCHED_CREATED:-at an unknown time}) is from before the last runner security fix ($SECURITY_FLOOR)."
+	note "It lacks the runner fixes made since. A checkout with Go 1.26+ builds the current code:"
+	note "  scripts/install.sh --from-source <checkout>"
+}
+
+# allow_old_build asks whether the build just fetched for the hub's commit may
+# be installed although it is from before SECURITY_FLOOR. An old build is a
+# genuine one, so nothing else stops it; and a hub that was taken over could
+# name one to bring back runner bugs fixed since. Only a person at a terminal
+# can say yes: --yes does not (an unattended install must not be how a hub
+# walks a runner back), and a dry run changes nothing. --commit <sha> is the
+# way to install one on purpose.
+allow_old_build() {
+	local commit="$1" answer
+	warn "the hub runs $commit, and GitHub's build of it (made ${FETCHED_CREATED:-at an unknown time}) is from before the last runner security fix ($SECURITY_FLOOR)."
+	note "It lacks the runner fixes made since. An honest hub that asks for it needs updating;"
+	note "a hub that was taken over could ask for it to bring those bugs back."
+	if [ "$DRY" = 1 ]; then
+		note "(dry run) a real run asks before installing it"
+		return 1
+	fi
+	if ! on_terminal; then
+		note "no terminal to ask; not installing it. To install it on purpose: --commit $commit"
+		return 1
+	fi
+	read -r -p "Install the older build anyway? [y/N] " answer || answer=""
+	case "$answer" in
+	y | Y | yes | YES) return 0 ;;
+	esac
+	note "not installing it. To install it on purpose later: --commit $commit"
+	return 1
+}
+
 # verify_attestation checks a fetched binary's GitHub build attestation with
 # gh: built by this repository's container.yml on a GitHub-hosted runner, from
 # commit. gh needs a login for it; without one the digest check stands alone.
@@ -440,7 +515,7 @@ verify_attestation() {
 # commit, or latest) into out, and checks it. It returns 1 when GitHub has no
 # such build, and stops the script when one does not check out.
 fetch_verified() {
-	local want="$1" out="$2" plat name tag dir token code digest title revision got
+	local want="$1" out="$2" plat name tag dir token code digest title revision created got
 	plat="$(platform)" || exit 1
 	name="nodevas-$plat"
 	if [ "${plat%%-*}" = windows ]; then
@@ -483,6 +558,7 @@ fetch_verified() {
 	if [ "$want" != latest ] && [ "$revision" != "$want" ]; then
 		die "$CLI_REPOSITORY:$tag was built from $revision, not $want"
 	fi
+	created="$(manifest_created "$dir/manifest.json")" || created=""
 
 	# The blob is served from a signed URL on another GitHub host; curl does
 	# not pass the token on to it.
@@ -499,7 +575,8 @@ fetch_verified() {
 	verify_attestation "$out" "$revision"
 	chmod +x "$out"
 	FETCHED_COMMIT="$revision"
-	note "commit $revision"
+	FETCHED_CREATED="$created"
+	note "commit $revision${created:+, built $created}"
 }
 
 # --- steps ------------------------------------------------------------------
@@ -540,20 +617,34 @@ build_binary() {
 # download_binary fetches GitHub's build into the temp dir (BUILT): of
 # --commit; else, on a re-run whose installed runner is logged in, of the
 # commit the hub runs; else of the latest commit, which step_match_hub swaps
-# for the hub's own once this runner is logged in. A dry run fetches too, into
-# the temp dir, as it would build.
+# for the hub's own once this runner is logged in. A build the hub asked for
+# from before SECURITY_FLOOR is not taken on the hub's word (allow_old_build):
+# the latest build is fetched in its place. A dry run fetches too, into the
+# temp dir, as it would build.
 download_binary() {
-	local want="$COMMIT" hub_commit
+	local want="$COMMIT" hub_commit="" from_hub=0
 	if [ -z "$want" ] && [ "$STANDALONE" = 0 ] && [ -f "$INSTALLED" ]; then
 		if hub_commit="$("$INSTALLED" runner hub-version ${CFG[@]+"${CFG[@]}"} 2>/dev/null)" && is_commit "$hub_commit"; then
 			note "the hub runs $hub_commit"
 			want="$hub_commit"
+			from_hub=1
 		fi
 	fi
 	ensure_tmp
 	BUILT="$TMP_DIR/fetched/nodevas${EXE}"
 	fetch_verified "${want:-latest}" "$BUILT" ||
 		die "GitHub has no build of ${want:-latest} for $(platform); pass --binary, or --from-source with Go 1.26+"
+	if [ "$from_hub" = 1 ] && older_than_floor "$FETCHED_CREATED" && ! allow_old_build "$want"; then
+		HUB_DECLINED="$want"
+		fetch_verified latest "$BUILT" ||
+			die "GitHub has no latest build for $(platform); pass --binary, or --from-source with Go 1.26+"
+		from_hub=0
+	fi
+	# The latest build, or --commit: nobody but GitHub or the person picked
+	# it, so an old one is installed, with a warning.
+	if [ "$from_hub" = 0 ] && older_than_floor "$FETCHED_CREATED"; then
+		warn_old_build
+	fi
 	DOWNLOADED=1
 }
 
@@ -619,13 +710,15 @@ install_binary() {
 # when that is another one, installs GitHub's build of it instead. The hub's
 # answer only picks the build; fetch_verified checks it against GitHub. A hub
 # that cannot say (older than the version endpoint, a local build), or whose
-# commit GitHub never built, keeps the latest build, with a warning. Nothing
-# here updates a runner later: the binary changes only when this script runs.
+# commit GitHub never built, keeps the latest build, with a warning; so does
+# one whose build is from before SECURITY_FLOOR, unless the person at the
+# terminal says to install it (allow_old_build). Nothing here updates a runner
+# later: the binary changes only when this script runs.
 step_match_hub() {
 	if [ "$DOWNLOADED" = 0 ] || [ -n "$COMMIT" ]; then
 		return 0
 	fi
-	local hub_commit err="$TMP_DIR/hub-version.err"
+	local hub_commit err="$TMP_DIR/hub-version.err" kept="$FETCHED_COMMIT" kept_created="$FETCHED_CREATED"
 	say "asking the hub which commit it runs"
 	show "$NV" runner hub-version ${CFG[@]+"${CFG[@]}"}
 	if ! hub_commit="$("$NV" runner hub-version ${CFG[@]+"${CFG[@]}"} 2>"$err")"; then
@@ -647,9 +740,20 @@ step_match_hub() {
 		return 0
 	fi
 	note "the hub runs $hub_commit"
+	if [ "$hub_commit" = "$HUB_DECLINED" ]; then
+		note "its build is from before the last runner security fix and was not installed; kept GitHub's build of $FETCHED_COMMIT"
+		return 0
+	fi
 	if ! fetch_verified "$hub_commit" "$TMP_DIR/hub/nodevas${EXE}"; then
 		warn "GitHub has no build of $hub_commit (a hub built before runner builds were published,"
 		warn "or not from $GITHUB_REPO); kept GitHub's build of $FETCHED_COMMIT"
+		return 0
+	fi
+	if older_than_floor "$FETCHED_CREATED" && ! allow_old_build "$hub_commit"; then
+		HUB_DECLINED="$hub_commit"
+		FETCHED_COMMIT="$kept"
+		FETCHED_CREATED="$kept_created"
+		note "kept GitHub's build of $kept"
 		return 0
 	fi
 	install_binary "$TMP_DIR/hub/nodevas${EXE}"

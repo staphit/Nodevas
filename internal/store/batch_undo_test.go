@@ -257,7 +257,7 @@ func TestAnUndoThatTrashedNothingCanBeRetried(t *testing.T) {
 	if err != nil || len(undone.Trashed) != 0 || len(undone.Refused) != 1 {
 		t.Fatalf("undo = %+v %v", undone, err)
 	}
-	if err := st.ReleaseClaim(id, "agent-7"); err != nil {
+	if err := st.ReleaseClaim(identity.Local, id, "agent-7"); err != nil {
 		t.Fatal(err)
 	}
 	undone, err = st.UndoBatch(batchBea, result.BatchID, BatchUndoOptions{})

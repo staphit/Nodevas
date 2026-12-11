@@ -231,7 +231,7 @@ func TestHookReportsChangesOnlyWhileANodeIsClaimed(t *testing.T) {
 	}
 
 	// Released: nothing more is recorded.
-	if err := pm.Store().ReleaseClaim("n1", "mcp:alice"); err != nil {
+	if err := pm.Store().ReleaseClaim(identity.Local, "n1", "mcp:alice"); err != nil {
 		t.Fatal(err)
 	}
 	Run(ctx, "claude", EventPostToolUse, edit(filepath.Join(repo, "keep.txt")), opts)

@@ -29,6 +29,14 @@ git --git-dir=<project>/.vised/git log --stat
 
 Nodevas runs its git with none of your machine's git settings: no global config, hooks, signing or credential helpers.
 
+`.vised/git` comes with the project folder, so a cloned or shared folder can bring one, and so can a pull in a checkout the project sits in. Nodevas takes only its commits and branches as they are. Before every git command it runs there, including a backup push, it does three things:
+
+- It writes the repository's `config` and `info/exclude` back to its own. So settings planted there (filters, includes, URL rewrites) never apply, and the reflog stays off.
+- It removes what it never writes: `info/attributes`, `objects/info/alternates`, `commondir`, `logs`, `worktrees`, `rr-cache` and `modules` (the git folders of submodules).
+- It removes any link it finds where git would write or delete through it. If `.vised`, `.vised/git`, `HEAD`, a folder or file under `refs`, or a folder of the object store is a link, Nodevas refuses to use that history and says so.
+
+Nodevas's git commands never go into a submodule, even when the project's `.gitmodules` asks for it. The Git tab's status and the backup's fetch both skip submodules, so the settings of another repository in the project folder never apply, and the backup's token is never sent from there.
+
 The trash still keeps its own copies under `.vised/trash/`.
 
 ## Backup to a git remote

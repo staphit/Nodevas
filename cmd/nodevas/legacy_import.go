@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,12 +17,22 @@ import (
 	"nodevas/internal/legacysqlite"
 )
 
-// importLegacy is serve's startup step: import the workspace's old SQLite
-// database once, before anything reads the new one. It fails closed: a
-// server that started empty would have its administrator re-created, after
-// which the import would be refused.
+// importLegacy is serve's startup step: import the content of the
+// workspace's old SQLite database once, before anything reads the new one.
+// The file can be anyone's, so what decides whom the hub trusts stays out
+// (legacysqlite's package comment); a team hub's file, which holds accounts,
+// is imported only by hand. It fails closed: a server that started empty
+// would have its administrator re-created, after which the import would be
+// refused.
 func importLegacy(ctx context.Context, database *db.DB, root string) error {
 	result, err := legacysqlite.MaybeImport(ctx, database, root)
+	if errors.Is(err, legacysqlite.ErrHasAccounts) {
+		return fmt.Errorf("%s holds accounts, so it is a team hub's database. Starting serve does not import accounts by itself, "+
+			"because a file in a workspace folder can come from anyone and accounts decide who may sign in.\n"+
+			"Nothing was imported and the file is unchanged. If the file is your own, import all of it with "+
+			"`nodevas db import-sqlite --project %q` and start again; otherwise start without it by setting %s=1, or move it away",
+			result.Source, root, legacysqlite.SkipEnv)
+	}
 	if err != nil {
 		return fmt.Errorf("importing %s failed: %w\n"+
 			"Nothing was imported and the file is unchanged. Compare it with the database using "+
@@ -41,8 +52,10 @@ func importLegacy(ctx context.Context, database *db.DB, root string) error {
 	return nil
 }
 
-// importSQLiteCmd is `nodevas db import-sqlite`: import the workspace's old
-// SQLite file, or with report compare it with the database.
+// importSQLiteCmd is `nodevas db import-sqlite`: import all of the
+// workspace's old SQLite file, accounts, runners and settings included, or
+// with report compare it with the database. A person runs it on purpose, for
+// a file they know is their own; serve's own import takes the content only.
 func importSQLiteCmd(ctx context.Context, root string, report bool, w io.Writer) error {
 	database, err := db.OpenRoot(root)
 	if err != nil {
@@ -67,7 +80,7 @@ func importSQLiteCmd(ctx context.Context, root string, report bool, w io.Writer)
 		}
 		return nil
 	}
-	result, err := legacysqlite.MaybeImport(ctx, database, root)
+	result, err := legacysqlite.MaybeImportAll(ctx, database, root)
 	if err != nil {
 		return err
 	}
