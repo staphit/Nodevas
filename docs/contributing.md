@@ -24,6 +24,7 @@ npm --prefix web exec -- vitest run
 npm run build --prefix web
 
 npm --prefix desktop test     # desktop packaging and workflow checks (CI runs them too)
+node --test ".github/review-chain/test/*.test.mjs"   # the review chain's rules, workflow and bot
 
 bash scripts/install_test.sh
 ```
@@ -44,6 +45,12 @@ For end-to-end tests, install Playwright Chromium first. The run shares one Post
 npm --prefix web exec -- playwright install --with-deps chromium
 npm run e2e --prefix web
 ```
+
+## How a Pull Request is reviewed
+
+The review chain (`.github/review-chain/`, [how it works](../.github/review-chain/README.md)) labels each Pull Request with a risk and says in one comment what it waits on. Docs, tests, UI text and styles need an AI review only; other code waits for the owner; sign-in, the database, the runner, releases and anything under `.github/` always do. A Pull Request from a fork is always read by the owner.
+
+A large change is easier to get in as a stack of small ones: `prbot plan` shows how to cut a branch so that only the layers that need a person wait for one.
 
 ## Demo videos
 

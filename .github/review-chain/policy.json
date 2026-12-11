@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "mode": "observe",
+  "owners": ["staphit"],
+  "human": [
+    {
+      "name": "sign-in, accounts and secrets",
+      "paths": [
+        "internal/auth/**",
+        "internal/identity/**",
+        "internal/members/**",
+        "internal/secrets/**",
+        "internal/secretenv/**",
+        "internal/redact/**",
+        "internal/mail/**",
+        "web/src/stepup/**"
+      ]
+    },
+    {
+      "name": "the database and stored projects",
+      "paths": [
+        "internal/db/**",
+        "internal/dbconn/**",
+        "internal/embeddedpg/**",
+        "internal/legacysqlite/**",
+        "internal/testpg/**",
+        "internal/store/**"
+      ]
+    },
+    {
+      "name": "what runs agents on a person's machine",
+      "paths": [
+        "internal/runner/**",
+        "internal/runnerwire/**",
+        "internal/agenthook/**",
+        "internal/agentsetup/**"
+      ]
+    },
+    {
+      "name": "who may call what, and unattended merges",
+      "paths": [
+        "internal/server/**",
+        "internal/autopilot/**",
+        "internal/runs/sensitive.go"
+      ]
+    },
+    {
+      "name": "the command line, the desktop app and releases",
+      "paths": [
+        "cmd/**",
+        "desktop/**",
+        "packaging/**",
+        "VERSION",
+        "LICENSE",
+        "docs/code-signing-policy.md"
+      ]
+    },
+    {
+      "name": "the web build and its test set-up",
+      "paths": [
+        "web/*.ts",
+        "web/*.json",
+        "web/*.html",
+        "web/embed.go"
+      ]
+    },
+    {
+      "name": "the review rules",
+      "paths": ["REVIEW.md"]
+    }
+  ],
+  "low": [
+    {
+      "name": "docs",
+      "paths": ["docs/**", "**/*.md"],
+      "deletable": true
+    },
+    {
+      "name": "tests",
+      "paths": ["**/*_test.go", "web/src/**/*.test.{ts,tsx}"]
+    },
+    {
+      "name": "UI text",
+      "paths": ["web/src/i18n.ts"]
+    },
+    {
+      "name": "styles",
+      "paths": ["web/src/styles/**", "web/src/**/*.css"]
+    },
+    {
+      "name": "demo projects",
+      "paths": ["demo/**"],
+      "deletable": true
+    }
+  ],
+  "limits": {
+    "lowMaxLines": 800,
+    "lowMaxFiles": 40,
+    "standardAutoMaxLines": 0
+  },
+  "review": {
+    "agents": ["opencode"],
+    "models": { "opencode": "opencode/deepseek-v4.1-flash-free" },
+    "timeoutMinutes": 30,
+    "maxDiffBytes": 400000
+  }
+}
