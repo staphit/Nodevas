@@ -130,6 +130,11 @@ jobs:
       - name: Desktop and workflow checks
         run: npm --prefix desktop test
 
+      # The review chain decides which pull requests need the owner: its
+      # rules, its workflow's safety and its bot, on Node's own test runner.
+      - name: Review chain checks
+        run: node --test ".github/review-chain/test/*.test.mjs"
+
       - name: Build bundle
         run: npm run build --prefix web
 

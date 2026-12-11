@@ -1,0 +1,122 @@
+name: Review chain
+
+# Says of every pull request whether it needs the owner or nobody, by the
+# fixed rules in .github/review-chain/policy.json: a risk label, one comment
+# that is edited in place, and the commit status review-chain/gate.
+#
+# pull_request_target, so that a pull request cannot change the rules it is
+# judged by: the workflow and the rules are the default branch's. That
+# trigger hands a fork's pull request a token that can write, which is safe
+# only because nothing here checks out or runs the pull request's code: the
+# first job reads the change through GitHub's API and decides, with a token
+# that can only read; the second writes what the first decided, and runs no
+# project code at all.
+#
+# The status event re-judges a pull request when the review bot reports
+# (review-chain/ai-review) or the owner approves (review-chain/approval).
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+  status:
+
+permissions: {}
+
+# One at a time per commit, in order: the run that started last has read the
+# newest state, and it is the one whose answer stays.
+concurrency:
+  group: review-chain-${{ github.event.pull_request.head.sha || github.event.sha }}
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    name: Decide
+    if: >-
+      github.event_name != 'status' ||
+      github.event.context == 'review-chain/ai-review' ||
+      github.event.context == 'review-chain/approval'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      plan: ${{ steps.decide.outputs.plan }}
+    steps:
+      # Always the default branch, whatever the pull request's base is: a
+      # stacked pull request's base is another pull request's branch, whose
+      # copy of the rules nobody has reviewed yet.
+      - name: Check out the default branch's rules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/review-chain
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Decide
+        id: decide
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node .github/review-chain/ci.mjs > "$RUNNER_TEMP/plan.json"
+          # The script always prints one JSON value; "null" means nothing to judge.
+          [ -s "$RUNNER_TEMP/plan.json" ] || { echo "The decide script printed nothing." >&2; exit 1; }
+          if [ "$(jq 'type' "$RUNNER_TEMP/plan.json")" = '"object"' ]; then
+            jq '{pr, tier, merge, statuses}' "$RUNNER_TEMP/plan.json"
+            echo "plan=$(base64 -w0 "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nothing to judge for this event."
+          fi
+
+  publish:
+    name: Publish
+    needs: decide
+    if: needs.decide.outputs.plan != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Write the status, the labels and the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PLAN: ${{ needs.decide.outputs.plan }}
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/plan.json"
+          printf '%s' "$PLAN" | base64 -d > "$plan"
+          pr="$(jq -r '.pr' "$plan")"
+          sha="$(jq -r '.sha' "$plan")"
+          if ! [[ "$pr" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "The plan names no pull request."
+            exit 1
+          fi
+
+          jq -c '.statuses[] | {context, state, description}' "$plan" | while IFS= read -r status; do
+            printf '%s' "$status" | gh api --method POST "repos/$REPO/statuses/$sha" --input - > /dev/null
+          done
+
+          if [ "$(jq '.labels.add | length' "$plan")" -gt 0 ]; then
+            jq '{labels: .labels.add}' "$plan" | gh api --method POST "repos/$REPO/issues/$pr/labels" --input - > /dev/null
+          fi
+          jq -r '.labels.remove[] | @uri' "$plan" | while IFS= read -r label; do
+            gh api --method DELETE "repos/$REPO/issues/$pr/labels/$label" > /dev/null || true
+          done
+
+          if [ "$(jq '.comment != null' "$plan")" = "true" ]; then
+            id="$(jq -r '.comment.id // empty' "$plan")"
+            if [[ "$id" =~ ^[0-9]+$ ]]; then
+              jq '{body: .comment.body}' "$plan" | gh api --method PATCH "repos/$REPO/issues/comments/$id" --input - > /dev/null
+            else
+              jq '{body: .comment.body}' "$plan" | gh api --method POST "repos/$REPO/issues/$pr/comments" --input - > /dev/null
+            fi
+          fi
