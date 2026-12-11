@@ -3,19 +3,128 @@
 ; An all-users install outside Program Files keeps the ACL of the folder it
 ; sits in. On a drive root or a data drive that lets every signed-in user
 ; replace Nodevas.exe, resources\bin\nodevas.exe or postgres.exe, which run
-; as whoever opens Nodevas next. Installs made with the old folder page are
-; like that, as are /D= installs, and every upgrade installs into the same
-; folder again (the template reads InstallLocation back). So once the files
-; are in place, an all-users folder outside Program Files gets the rules
-; Program Files has: SYSTEM and administrators change it, users and app
-; containers only read and run it. Program Files itself is left as it is.
+; as whoever opens Nodevas next, or the uninstaller, which the next upgrade
+; runs as administrator. Installs made with the old folder page are like
+; that, as are /D= installs, and every upgrade installs into the same folder
+; again (the template reads InstallLocation back). A just-me install outside
+; the user's own Programs folder (the default, %LOCALAPPDATA%\Programs) is
+; open the same way, and its upgrades run as that user.
 ;
-; A just-me install outside the user's own Programs folder (the default,
-; %LOCALAPPDATA%\Programs) is open the same way, and its upgrades run as
-; that user. It gets the rules the user's profile has: SYSTEM,
-; administrators and that user change it, nobody else even reads it.
+; Locking such a folder once the files are in place is too late: while they
+; are written another user may replace one, keep a handle open to write it
+; after the lock, or leave a DLL of their own, and the lock then guards
+; their copy. Nor does a locked folder help when a folder above it may be
+; renamed and put back with other files. So customUnInstallCheck, the last
+; hook the template runs before it writes a file (after the old version is
+; uninstalled, before SetOutPath $INSTDIR), moves such an install to the
+; folder it belongs in: Program Files for all users, the user's Programs
+; folder for just me. customInstall then points kept shortcuts there, and
+; still locks a folder outside those two, in case an electron-builder
+; release stops calling that hook: Program Files' rules for all users
+; (SYSTEM and administrators change it, users and app containers only read
+; and run it), the user profile's for just me (SYSTEM, administrators and
+; that user change it, nobody else even reads it).
+
+!ifndef BUILD_UNINSTALLER
+  ; The folder an install was moved out of, or empty. Declared for the
+  ; installer only: makensis runs with -WX, and in the uninstaller build an
+  ; unused variable is a warning.
+  Var nodevasMovedFrom
+!endif
+
+!macro customUnInstallCheck
+  ; Defining this macro replaces the template's own check of the old
+  ; version's uninstall (handleUninstallResult), so it comes first, as the
+  ; template has it: an uninstaller that could not start is noted, one that
+  ; failed stops the install.
+  ${if} ${Errors}
+    DetailPrint `Uninstall was not successful. Not able to launch uninstaller!`
+  ${elseif} $R0 != 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0"
+    DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
+    SetErrorLevel 2
+    Quit
+  ${endif}
+
+  Push $0
+  Push $1
+  Push $2
+  ; $0 is the folder this kind of install belongs in.
+  StrCpy $0 ""
+  StrCpy $nodevasMovedFrom ""
+  ${if} $installMode == "all"
+    ; Program Files, picked as the template picks it for a first install.
+    StrCpy $0 "$PROGRAMFILES"
+    !ifdef APP_64
+      ${if} ${RunningX64}
+        StrCpy $0 "$PROGRAMFILES64"
+      ${endif}
+    !endif
+    !ifdef MENU_FILENAME
+      StrCpy $0 "$0\${MENU_FILENAME}"
+    !endif
+    StrCpy $0 "$0\${APP_FILENAME}"
+    StrCpy $nodevasMovedFrom "$INSTDIR"
+    StrLen $1 "$PROGRAMFILES\"
+    StrCpy $2 "$INSTDIR" $1
+    ${if} $2 == "$PROGRAMFILES\"
+      StrCpy $nodevasMovedFrom ""
+    ${endif}
+    StrLen $1 "$PROGRAMFILES64\"
+    StrCpy $2 "$INSTDIR" $1
+    ${if} $2 == "$PROGRAMFILES64\"
+      StrCpy $nodevasMovedFrom ""
+    ${endif}
+  ${elseif} $installMode == "CurrentUser"
+    StrCpy $0 "$LOCALAPPDATA\Programs\${APP_FILENAME}"
+    StrCpy $nodevasMovedFrom "$INSTDIR"
+    StrLen $1 "$LOCALAPPDATA\Programs\"
+    StrCpy $2 "$INSTDIR" $1
+    ${if} $2 == "$LOCALAPPDATA\Programs\"
+      StrCpy $nodevasMovedFrom ""
+    ${endif}
+  ${endif}
+  ; "C:\Program Files\..\Nodevas" starts like Program Files but is C:\Nodevas:
+  ; a path with .. in it is moved too.
+  ${if} $0 != ""
+    StrCpy $1 0
+    ${Do}
+      StrCpy $2 "$INSTDIR" 2 $1
+      ${if} $2 == ".."
+        StrCpy $nodevasMovedFrom "$INSTDIR"
+        StrCpy $2 ""
+      ${else}
+        IntOp $1 $1 + 1
+      ${endif}
+    ${LoopUntil} $2 == ""
+  ${endif}
+  ${if} $nodevasMovedFrom != ""
+    DetailPrint "Installing into $0: other accounts may be able to change $nodevasMovedFrom"
+    StrCpy $INSTDIR "$0"
+    StrCpy $appExe "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+  ${endif}
+  Pop $2
+  Pop $1
+  Pop $0
+!macroend
 
 !macro customInstall
+  ; Upgrades keep the Start menu and desktop shortcuts, which for a moved
+  ; install still open the old folder. The old uninstaller has just removed
+  ; it, and anyone who may write where it was could put a Nodevas.exe there
+  ; for them to open, so they open the new folder instead.
+  ${if} $nodevasMovedFrom != ""
+    ${if} ${FileExists} "$newStartMenuLink"
+      CreateShortCut "$newStartMenuLink" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
+      ClearErrors
+      WinShell::SetLnkAUMI "$newStartMenuLink" "${APP_ID}"
+    ${endif}
+    ${if} ${FileExists} "$newDesktopLink"
+      CreateShortCut "$newDesktopLink" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
+      ClearErrors
+      WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
+    ${endif}
+  ${endif}
   ${if} $installMode == "all"
     Push $0
     Push $1

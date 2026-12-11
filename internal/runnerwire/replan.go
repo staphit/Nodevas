@@ -24,8 +24,10 @@ import (
 //	END RECONCILE
 //
 // The hub applies the block once the run ends, and only what the rules allow
-// (a done task stays done, a task with a run in progress is never changed),
-// so a planner, or text it read in the repository, cannot do more than that.
+// (a done task stays done, a task with a run in progress is never changed,
+// and a node the planner's own agent could not change, such as a Review or a
+// human-only node, is only flagged; the writes go as that agent), so a
+// planner, or text it read in the repository, cannot do more than that.
 
 // Reconciliation block markers and actions.
 const (

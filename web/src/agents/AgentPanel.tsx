@@ -13,7 +13,7 @@ import { WaitingForYouButton } from "../autopilot/HumanReview";
 import { useApp } from "../store";
 import { AgentChatEmpty } from "./AgentChatEmpty";
 import { AskCard } from "./AskCard";
-import { canAnswerAsk, canManageSession, useAgents } from "./agentStore";
+import { canAnswerAsk, canManageSession, sessionAddress, useAgents } from "./agentStore";
 import { drawerAsks } from "./askList";
 import {
   addAttachments,
@@ -363,7 +363,8 @@ export function AgentPanel({ onClose, docked = false }: { onClose?: () => void; 
         ) : (
           <div className="agent-roster-list">
             {sessions.map((s) => {
-              const isTarget = selectedRecipient === s.name;
+              const address = sessionAddress(s);
+              const isTarget = selectedRecipient === address;
               const holding = s.inbound === "hold";
               const repoBranch = s.repo
                 ? s.branch
@@ -388,7 +389,7 @@ export function AgentPanel({ onClose, docked = false }: { onClose?: () => void; 
                     <button
                       type="button"
                       className="agent-session-name"
-                      onClick={() => setSelectedRecipient(s.name)}
+                      onClick={() => setSelectedRecipient(address)}
                       title={t("agents.targetSession", { name: s.name })}
                     >
                       {label}
@@ -516,8 +517,10 @@ export function AgentPanel({ onClose, docked = false }: { onClose?: () => void; 
                     type="button"
                     className="agent-reply-btn"
                     onClick={() => {
+                      // Its sender's whole address (<actor>/<session>):
+                      // the session name alone is any account's to take.
                       if (m.senderSession && m.senderSession !== "web") {
-                        setSelectedRecipient(m.senderSession);
+                        setSelectedRecipient(m.from);
                       }
                       setReplyToId(m.id);
                       inputRef.current?.focus();
@@ -548,7 +551,7 @@ export function AgentPanel({ onClose, docked = false }: { onClose?: () => void; 
             >
               <option value="*">{t("agents.broadcastAll")}</option>
               {sessions.map((s) => (
-                <option key={s.id} value={s.name}>
+                <option key={s.id} value={sessionAddress(s)}>
                   {s.actorName ? `${s.actorName}/${s.name}` : s.name} ({s.agent})
                 </option>
               ))}

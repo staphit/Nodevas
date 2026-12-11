@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"mime"
@@ -32,10 +33,11 @@ import (
 //	http://localhost:<port>/p/<token>/<path>
 //
 // The hub hands out the other loopback name than its own (localhost against
-// 127.0.0.1), so the page never shares the hub's cookie jar either. Nothing
-// is built, run or listed: a file under the run's folder, read with the
-// repo browse rules (no secret, no .git, no link out, regular files only),
-// or a 404.
+// 127.0.0.1), so the page never shares the hub's cookie jar either; and the
+// page runs sandboxed with an opaque origin (previewCSP), so it shares no
+// other local web app's either. Nothing is built, run or listed: a file
+// under the run's folder, read with the repo browse rules (no secret, no
+// .git, no link out, regular files only), or a 404.
 
 const (
 	// previewTTL: a token dies this long after it was last used.
@@ -46,14 +48,30 @@ const (
 	previewTokenBytes = 16
 )
 
-// previewCSP lets the run's page run its own scripts and styles and load
-// public resources (a map, a font), but talk to nothing on this machine but
-// itself: no fetch to the hub or anywhere else, no worker, no plugin, no
-// form post, no framing.
-const previewCSP = "default-src 'none'; script-src 'self' 'unsafe-inline' https:; style-src 'self' 'unsafe-inline' https:; " +
-	"img-src 'self' data: blob: https:; font-src 'self' data: https:; media-src 'self' data: blob: https:; " +
-	"connect-src 'self'; frame-src https:; worker-src 'none'; manifest-src 'none'; object-src 'none'; " +
-	"base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+// previewSandbox is the page's sandbox: everything a page made for a person
+// to look at uses (its scripts, its forms' submit handlers, alert and
+// confirm, a link that opens a tab, a download, a game's pointer lock), but
+// no allow-same-origin. The page's origin is opaque, not the loopback name
+// it is served on: that name is every local web app's too, and cookies are
+// shared across ports, so a page with a real origin could read and set
+// theirs (document.cookie). It keeps no cookies or storage of its own either.
+const previewSandbox = "allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox " +
+	"allow-downloads allow-pointer-lock"
+
+// previewCSP is the Content-Security-Policy of the preview server at port.
+// It lets the run's page run its own scripts and styles and load public
+// resources (a map, a font), but talk to nothing on this machine but itself:
+// no fetch to the hub or anywhere else, no worker, no plugin, no form post,
+// no framing. Itself is 'self' and its addresses by both loopback names, as
+// a browser may match 'self' of an opaque origin to nothing.
+func previewCSP(port int) string {
+	self := fmt.Sprintf("'self' http://localhost:%d http://127.0.0.1:%d", port, port)
+	return "sandbox " + previewSandbox + "; default-src 'none'; " +
+		"script-src " + self + " 'unsafe-inline' https:; style-src " + self + " 'unsafe-inline' https:; " +
+		"img-src " + self + " data: blob: https:; font-src " + self + " data: https:; " +
+		"media-src " + self + " data: blob: https:; connect-src " + self + "; frame-src https:; worker-src 'none'; " +
+		"manifest-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
 
 // previewTypes are the files served inline, by extension; anything else is
 // a download.
@@ -179,6 +197,8 @@ type previewServer struct {
 	listener net.Listener
 	server   *http.Server
 	sem      chan struct{}
+	// csp is previewCSP for this server's port.
+	csp string
 	// now is the clock; tests move it.
 	now func() time.Time
 	// allowed, asked at every request, says whether a grant of repoID still
@@ -207,6 +227,7 @@ func startPreviewServer(allowed func(repoID string) bool) (*previewServer, error
 		grants:   map[string]*previewGrant{},
 		byRun:    map[string]string{},
 	}
+	p.csp = previewCSP(p.port())
 	// Its error log names no request: a token is in every path.
 	p.server = &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute,
 		ErrorLog: log.New(io.Discard, "", 0)}
@@ -322,10 +343,15 @@ func (p *previewServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cross-Origin-Opener-Policy", "same-origin")
-	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	// The sandboxed page's own files are cross-origin to it (previewCSP): a
+	// same-origin resource policy would block its images and scripts, and
+	// its module scripts, fonts and fetches are CORS requests. The token in
+	// the path is what opens them, and the page could read them anyway.
+	h.Set("Cross-Origin-Resource-Policy", "cross-origin")
+	h.Set("Access-Control-Allow-Origin", "*")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
-	h.Set("Content-Security-Policy", previewCSP)
+	h.Set("Content-Security-Policy", p.csp)
 	switch {
 	case !previewHostOK(r.Host):
 		http.Error(w, "forbidden", http.StatusForbidden)

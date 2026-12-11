@@ -87,9 +87,21 @@ export type AgentAskDecision =
   | "approve_run";
 
 /** What allowing a permission prompt for the rest of its run covers: every
- * later call of its tool, the same shell command only, or this call alone
- * (a shell command cut to fit). */
-export type AgentAskRunScope = "tool" | "command" | "once";
+ * later call of its tool (a tool that only reads), the same shell command
+ * only, the same call only (a tool the hub does not know), a file tool's
+ * files in the run's own copy only, or this call alone (an input cut to fit,
+ * or a file outside the run's copy or hidden). */
+export type AgentAskRunScope = "tool" | "command" | "call" | "worktree" | "once";
+
+/** The peer message an ask is about: answering it also sends the decision,
+ * as the person's verified decision, to that message's sender. */
+export interface AgentAskAbout {
+  id: string;
+  /** The message's sender, who gets the decision: <account>/<session>. */
+  to: string;
+  body: string;
+  createdAt: number;
+}
 
 export interface AgentAskAnswerRequest {
   decision: AgentAskDecision;
@@ -106,6 +118,9 @@ export interface AgentAsk {
   agent?: string;
   question: string;
   aboutMsgId?: string;
+  /** The message aboutMsgId names, while the ask waits, for a viewer who may
+   * answer it (GET /api/agents/asks). Absent elsewhere and from an older hub. */
+  about?: AgentAskAbout;
   nodeId?: string;
   status: AgentAskStatus;
   decidedBy?: string;

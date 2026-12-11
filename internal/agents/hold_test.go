@@ -242,9 +242,15 @@ func TestSystemNoticesPassAHold(t *testing.T) {
 	if _, err := hub.SetInbound("p", "a1", InboundHold, "alice", false); err != nil {
 		t.Fatal(err)
 	}
-	res, err := hub.Send(ctx, SendInput{Project: "p", SenderActor: "root", IsHuman: true, To: "alice-bot", Body: "verdict", system: true})
+	res, err := hub.Send(ctx, SendInput{Project: "p", SenderActor: "root", IsHuman: true, To: "alice-bot", Body: "verdict", system: true, passHold: true})
 	if err != nil || res.Deliveries[0].Status == StatusHeld {
 		t.Fatalf("system notice = %+v, %v", res, err)
+	}
+	// A notice of a decision someone the hold does not answer to made
+	// waits like any peer's mail.
+	res, err = hub.Send(ctx, SendInput{Project: "p", SenderActor: "bob", IsHuman: true, To: "alice-bot", Body: "verdict", system: true})
+	if err != nil || res.Deliveries[0].Status != StatusHeld {
+		t.Fatalf("another account's notice = %+v, %v; want held", res, err)
 	}
 }
 

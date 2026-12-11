@@ -67,6 +67,12 @@ type Claim struct {
 	// Released is set when the holder finished or gave the node back. The
 	// record outlives the hold on purpose.
 	Released bool `json:"released,omitempty"`
+	// Account is the account that took the claim, as the server signed it
+	// in. Owner is only the name the caller claims under, the same
+	// "mcp:claude" for every Claude Code, so mail to whoever holds the node
+	// (node:<id>) goes by this instead. Empty on a claim from before it was
+	// kept.
+	Account string `json:"account,omitempty"`
 }
 
 // Live reports whether this claim still holds the node.
@@ -80,6 +86,32 @@ type claimsFile struct {
 	// Replayed remembers the request ids already carried out, so a retried
 	// call answers with what the first one did rather than doing it twice.
 	Replayed map[string]*replayedRequest `json:"replayed,omitempty"`
+	// Holders records who took each claim, by node id, as the server
+	// authenticated them. A claim's Owner is whatever string the caller
+	// chose, and runs of one CLI all send the same one, so it cannot tell
+	// the holder from another agent; this can (ReleaseClaim). It is kept
+	// beside the claims rather than in them, so the claims list shows no
+	// account ids.
+	Holders map[string]*claimHolder `json:"holders,omitempty"`
+}
+
+// claimHolder is the actor that took a claim: its account, its agent class
+// and role, and its run.
+type claimHolder struct {
+	ActorID   string              `json:"actorId"`
+	Agent     identity.AgentClass `json:"agent,omitempty"`
+	AgentRole string              `json:"agentRole,omitempty"`
+	RunID     string              `json:"runId,omitempty"`
+}
+
+func holderOf(actor identity.Actor) *claimHolder {
+	return &claimHolder{ActorID: actor.ID, Agent: actor.Agent, AgentRole: actor.AgentRole, RunID: actor.RunID}
+}
+
+// is reports whether actor is the one that took the claim. A claim recorded
+// before holders were kept has none, and nobody is its holder.
+func (h *claimHolder) is(actor identity.Actor) bool {
+	return h != nil && *h == *holderOf(actor)
 }
 
 // replayedRequest records only that a request was carried out, not what it
@@ -137,19 +169,25 @@ func (s *Store) claimsPath() string {
 // set rather than an error: claims are operational state, and refusing to serve
 // a project because a scratch file went bad would be the worse failure.
 func (s *Store) loadClaimsLocked() *claimsFile {
-	file := &claimsFile{Claims: map[string]*Claim{}, Replayed: map[string]*replayedRequest{}}
+	empty := func() *claimsFile {
+		return &claimsFile{Claims: map[string]*Claim{}, Replayed: map[string]*replayedRequest{}, Holders: map[string]*claimHolder{}}
+	}
+	file := empty()
 	raw, err := ReadProjectFileLimit(s.root, s.claimsPath(), maxClaimsFileBytes)
 	if err != nil {
 		return file
 	}
 	if err := json.Unmarshal(raw, file); err != nil {
-		return &claimsFile{Claims: map[string]*Claim{}, Replayed: map[string]*replayedRequest{}}
+		return empty()
 	}
 	if file.Claims == nil {
 		file.Claims = map[string]*Claim{}
 	}
 	if file.Replayed == nil {
 		file.Replayed = map[string]*replayedRequest{}
+	}
+	if file.Holders == nil {
+		file.Holders = map[string]*claimHolder{}
 	}
 	return file
 }
@@ -159,6 +197,11 @@ func (file *claimsFile) prune(now time.Time) {
 	for id, claim := range file.Claims {
 		if claim == nil || now.Sub(claim.Expires) > claimRetention {
 			delete(file.Claims, id)
+		}
+	}
+	for id := range file.Holders {
+		if file.Claims[id] == nil {
+			delete(file.Holders, id)
 		}
 	}
 	for id, entry := range file.Replayed {
@@ -238,18 +281,8 @@ func (s *Store) ClaimNode(actor identity.Actor, nodeID, owner string, lease time
 	if g.NodeByID(nodeID) == nil {
 		return nil, locale.Errorf("node %q not found", "找不到節點「%s」", nodeID)
 	}
-	if err := checkNodeWrite(actor, g.NodeByID(nodeID)); err != nil {
+	if err := checkClaim(actor, g, g.NodeByID(nodeID)); err != nil {
 		return nil, err
-	}
-	if err := checkRole(actor, g, engine.CapClaim, g.NodeByID(nodeID)); err != nil {
-		return nil, err
-	}
-	if nodeType := g.TypeOf(g.NodeByID(nodeID)); actor.IsAgent() && nodeType.AgentMode == engine.AgentNone {
-		return nil, &ErrNodeTypeDenied{
-			NodeID: nodeID, Type: nodeType.ID, Code: CodeNodeTypeForbidsAgent, Status: http.StatusForbidden,
-			said: locale.Say("node %q is a %s node: agents cannot take it",
-				"節點「%s」是 %s 節點：agent 不能接手", nodeID, typeName(nodeType)),
-		}
 	}
 	rs, err := s.LoadState()
 	if err != nil {
@@ -301,8 +334,10 @@ func (s *Store) ClaimNode(actor identity.Actor, nodeID, owner string, lease time
 		Owner:   owner,
 		At:      now,
 		Expires: now.Add(clampLease(lease)),
+		Account: actor.ID,
 	}
 	file.Claims[nodeID] = claim
+	file.Holders[nodeID] = holderOf(actor)
 	file.record(requestID, now)
 	if err := s.saveClaimsLocked(file); err != nil {
 		return nil, err
@@ -312,6 +347,26 @@ func (s *Store) ClaimNode(actor identity.Actor, nodeID, owner string, lease time
 		return nil, err
 	}
 	return &ClaimResult{Claim: claim, State: state, Node: task}, nil
+}
+
+// checkClaim is what taking node n asks of actor: write access to the node,
+// a role that may claim it, and, for an agent, a type agents may work.
+// Releasing somebody else's claim asks the same (ReleaseClaim).
+func checkClaim(actor identity.Actor, g *engine.Graph, n *engine.Node) error {
+	if err := checkNodeWrite(actor, n); err != nil {
+		return err
+	}
+	if err := checkRole(actor, g, engine.CapClaim, n); err != nil {
+		return err
+	}
+	if nodeType := g.TypeOf(n); actor.IsAgent() && nodeType.AgentMode == engine.AgentNone {
+		return &ErrNodeTypeDenied{
+			NodeID: n.ID, Type: nodeType.ID, Code: CodeNodeTypeForbidsAgent, Status: http.StatusForbidden,
+			said: locale.Say("node %q is a %s node: agents cannot take it",
+				"節點「%s」是 %s 節點：agent 不能接手", n.ID, typeName(nodeType)),
+		}
+	}
+	return nil
 }
 
 // reasonNotClaimable says why in words the caller can act on.
@@ -341,10 +396,14 @@ func reasonNotClaimable(readiness engine.Readiness, nodeID string) string {
 
 // ReleaseClaim gives a node back without finishing it.
 //
-// It takes no actor and applies no write-access check on purpose: if the
-// node's access is tightened while an agent holds it, the agent must still be
-// able to hand the node back rather than wedge it until the lease expires.
-func (s *Store) ReleaseClaim(nodeID, owner string) error {
+// The holder, the actor that took the claim (claimHolder), may always give
+// it back, with no write-access check: if the node's access is tightened
+// while an agent holds it, the agent must still be able to hand the node
+// back rather than wedge it until the lease expires. Anybody else must also
+// be allowed to claim the node (checkClaim). Naming the owner is not enough
+// on its own: runs of one CLI all send the same owner string, and anyone
+// who can read the board can read it off the claims list.
+func (s *Store) ReleaseClaim(actor identity.Actor, nodeID, owner string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -355,15 +414,44 @@ func (s *Store) ReleaseClaim(nodeID, owner string) error {
 	if !claim.Live(now) {
 		return &ErrNotOwner{}
 	}
+	g, _, err := s.loadGraphLocked()
+	if err != nil {
+		return err
+	}
+	node := g.NodeByID(nodeID)
+	if node == nil {
+		return locale.Errorf("node %q not found", "找不到節點「%s」", nodeID)
+	}
+	holder := file.Holders[nodeID].is(actor)
+	if !holder {
+		if err := checkClaim(actor, g, node); err != nil {
+			return err
+		}
+	}
 	if claim.Owner != strings.TrimSpace(owner) {
 		return &ErrNotOwner{Owner: claim.Owner}
 	}
 	claim.Released = true
-	// The node goes back to where it was found, or the queue would never offer
-	// it again.
-	if _, err := s.setStatusLocked(nodeID, engine.StatusReady, owner,
-		"released by "+owner); err != nil {
+	// The timeline names who gave the node back: the holder by the owner it
+	// claimed as, anybody else as themselves (as an acceptance write names
+	// its writer), not as the holder whose owner string they sent.
+	by, note := claim.Owner, "released by "+claim.Owner
+	if !holder {
+		by = acceptanceAttribution(actor)
+		note = "released by " + by + " (claimed by " + claim.Owner + ")"
+	}
+	rs, err := s.LoadState()
+	if err != nil {
 		return err
+	}
+	// The node goes back to where it was found, or the queue would never offer
+	// it again. One finished another way while the claim stood (a staged
+	// pipeline's approval) stays finished: giving back a claim does not
+	// reopen work.
+	if !engine.Settled(engine.ComputeStatuses(g, rs)[nodeID], definitionsOf(s)) {
+		if _, err := s.setStatusLocked(nodeID, engine.StatusReady, by, note); err != nil {
+			return err
+		}
 	}
 	return s.saveClaimsLocked(file)
 }

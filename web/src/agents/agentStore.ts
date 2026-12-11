@@ -33,6 +33,21 @@ export function excerpt(body: string, max = EXCERPT_CHARS): string {
 }
 
 /**
+ * The address that reaches this session and no other: its account and its
+ * name (`<actor>/<name>`), as the hub's Session.Address writes it. A bare
+ * name is only what some session goes by, and the hub hands mail, files
+ * and all, to the account behind it; with the account in the address,
+ * another member's session cannot answer to it.
+ */
+export function sessionAddress(session: Pick<AgentSession, "actorId" | "name">): string {
+  const actor = session.actorId.trim().replace(/^mcp:/, "") || "local";
+  // An attribution with a slash in it (only a standalone hub's MCP --actor
+  // can be one) would split the address in the wrong place.
+  if (actor.includes("/")) return session.name;
+  return `${actor}/${session.name}`;
+}
+
+/**
  * Whether the viewer may hold or open a session's inbound, or decide its held
  * messages: their own sessions, or anyone's for an admin. A null viewer is a
  * loopback server with no accounts, where everything is one's own.
@@ -259,7 +274,7 @@ export const useAgents = create<AgentStoreState>((set, get) => ({
         // Auto-select the first online session if current recipient is unset.
         let recipient = state.selectedRecipient;
         if (!recipient && roster.sessions.length > 0) {
-          recipient = roster.sessions[0].name;
+          recipient = sessionAddress(roster.sessions[0]);
         }
         return {
           sessions: roster.sessions,

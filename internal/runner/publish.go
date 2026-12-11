@@ -1,10 +1,12 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"nodevas/internal/redact"
@@ -167,39 +169,96 @@ func (j *jobs) setHubName(name string) {
 const maxFilePath = 1024
 
 // fitChanges makes a changes message one the hub takes: paths valid UTF-8 and
-// at most maxFilePath bytes, and the whole message under
-// MaxChangesMessageBytes, dropping the patch first (it is the big part), then
-// files from the end of the list.
+// at most maxFilePath bytes (a file with a longer path is left out), and the
+// whole message under MaxChangesMessageBytes, dropping the patch first (it
+// is the big part), then the files that cost the message the most bytes
+// (dropFiles). FilesTotal still counts every file, so the hub knows the list
+// is not whole and its checks hold rather than pass on a path they cannot
+// see.
 func fitChanges(runID string, changes *runnerwire.RunChanges) {
+	if changes.FilesTotal < len(changes.Files) {
+		changes.FilesTotal = len(changes.Files)
+	}
 	files := changes.Files[:0]
 	for _, f := range changes.Files {
-		f.Path = hubPath(f.Path)
-		f.OldPath = hubPath(f.OldPath)
-		if f.Path != "" {
+		var fits, oldFits bool
+		f.Path, fits = hubPath(f.Path)
+		f.OldPath, oldFits = hubPath(f.OldPath)
+		if f.Path != "" && fits && oldFits {
 			files = append(files, f)
 		}
 	}
 	changes.Files = files
-	fits := func() bool {
+	const budget = runnerwire.MaxChangesMessageBytes - 4<<10
+	size := func() int {
 		raw, err := json.Marshal(runnerwire.Envelope{Type: runnerwire.TypeChanges, RunID: runID, Changes: changes})
-		return err == nil && len(raw) <= runnerwire.MaxChangesMessageBytes-4<<10
+		if err != nil {
+			return budget + 1
+		}
+		return len(raw)
 	}
-	if fits() {
+	if size() <= budget {
 		return
 	}
 	if changes.Patch != "" {
 		changes.Patch, changes.PatchTruncated = "", true
 	}
-	for !fits() && len(changes.Files) > 0 {
+	if over := size() - budget; over > 0 {
+		dropFiles(changes, over)
+	}
+	// dropFiles counts exactly what encoding/json writes; this is only in
+	// case it ever does not.
+	for size() > budget && len(changes.Files) > 0 {
 		changes.Files = changes.Files[:len(changes.Files)/2]
 	}
 }
 
-// hubPath is a path as the hub stores it: valid UTF-8, no NUL, at most
-// maxFilePath bytes.
-func hubPath(p string) string {
+// dropFiles takes at least over bytes of JSON out of changes.Files, dropping
+// the costliest entries first (the later of two that cost the same) and
+// keeping the rest in git's order. The costliest go first because a change
+// padded to push a path off the list is padded with long names that JSON
+// escapes to six bytes a character, while the manifests, CI and build files
+// the hub's checks look for have short ones.
+func dropFiles(changes *runnerwire.RunChanges, over int) {
+	costs := make([]int, len(changes.Files))
+	for i, f := range changes.Files {
+		raw, _ := json.Marshal(f) // plain strings and numbers: it cannot fail
+		costs[i] = len(raw) + 1   // and its comma
+	}
+	order := make([]int, len(changes.Files))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if c := cmp.Compare(costs[b], costs[a]); c != 0 {
+			return c
+		}
+		return cmp.Compare(b, a)
+	})
+	drop := make([]bool, len(changes.Files))
+	for _, i := range order {
+		if over <= 0 {
+			break
+		}
+		drop[i] = true
+		over -= costs[i]
+	}
+	kept := changes.Files[:0]
+	for i, f := range changes.Files {
+		if !drop[i] {
+			kept = append(kept, f)
+		}
+	}
+	changes.Files = kept
+}
+
+// hubPath is a path as the hub stores it: valid UTF-8, no NUL. fits is false
+// when it is over maxFilePath bytes. Such a path is not cut to fit: that
+// would cut off its file name, which is what the hub's checks read (a
+// conftest.py deep enough would read as a plain folder).
+func hubPath(p string) (path string, fits bool) {
 	p = strings.ReplaceAll(strings.ToValidUTF8(p, "�"), "\x00", "")
-	return truncateUTF8(p, maxFilePath)
+	return p, len(p) <= maxFilePath
 }
 
 func short(sha string) string {

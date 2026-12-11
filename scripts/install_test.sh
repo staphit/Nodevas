@@ -101,13 +101,22 @@ D1="sha256:$(printf '%064d' 1)"
 D2="sha256:$(printf '%064d' 2)"
 EMPTY="sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
 
-# manifest prints an OCI manifest the way oras pushes one.
+# manifest prints an OCI manifest the way oras pushes one. CREATED is when the
+# build was made: by default long after any security floor, OLD_BUILD for one
+# of the builds published before the floor.
+NEW_BUILD="2099-01-01T00:00:00Z"
+OLD_BUILD="2026-10-26T16:11:05Z"
+CREATED="$NEW_BUILD"
 manifest() {
 	local digest="$1" title="$2" revision="$3"
 	printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","artifactType":"application/vnd.nodevas.cli.v1",'
 	printf '"config":{"mediaType":"application/vnd.oci.empty.v1+json","digest":"%s","size":2,"data":"e30="},' "$EMPTY"
 	printf '"layers":[{"mediaType":"application/octet-stream","digest":"%s","size":5,"annotations":{"org.opencontainers.image.title":"%s"}}],' "$digest" "$title"
-	printf '"annotations":{"org.opencontainers.image.created":"2026-10-26T00:00:00Z","org.opencontainers.image.revision":"%s","org.opencontainers.image.source":"https://github.com/staphit/Nodevas"}}' "$revision"
+	printf '"annotations":{'
+	if [ -n "$CREATED" ]; then
+		printf '"org.opencontainers.image.created":"%s",' "$CREATED"
+	fi
+	printf '"org.opencontainers.image.revision":"%s","org.opencontainers.image.source":"https://github.com/staphit/Nodevas"}}' "$revision"
 }
 
 manifest "$D1" nodevas-linux-amd64 "$C1" >"$WORK/m.json"
@@ -126,6 +135,27 @@ manifest "$D1" nodevas-linux-amd64 "${C1%?}" >"$WORK/short.json"
 expect_fail "short revision" manifest_revision "$WORK/short.json"
 manifest "sha256:abc" nodevas-linux-amd64 "$C1" >"$WORK/baddigest.json"
 expect_fail "short digest" manifest_layer_digest "$WORK/baddigest.json"
+
+# --- the security floor -----------------------------------------------------
+
+expect_eq "created" "$(manifest_created "$WORK/m.json")" "$NEW_BUILD"
+expect_eq "pretty created" "$(manifest_created "$WORK/pretty.json")" "$NEW_BUILD"
+CREATED="" manifest "$D1" nodevas-linux-amd64 "$C1" >"$WORK/nocreated.json"
+expect_fail "no creation time" manifest_created "$WORK/nocreated.json"
+# Only the one fixed-width UTC form compares as text; anything else is unknown.
+for bad in "2026-10-26T16:11:05+08:00" "2026-10-26 16:11:05Z" "2026-10-26T16:11:05.123Z" "2026-10-26" "9999" "latest"; do
+	CREATED="$bad" manifest "$D1" nodevas-linux-amd64 "$C1" >"$WORK/badcreated.json"
+	expect_fail "creation time \"$bad\"" manifest_created "$WORK/badcreated.json"
+done
+
+case "$SECURITY_FLOOR" in
+[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) pass ;;
+*) fail "SECURITY_FLOOR is not YYYY-MM-DDTHH:MM:SSZ: \"$SECURITY_FLOOR\"" ;;
+esac
+expect_ok "a build from before the floor is old" older_than_floor "$OLD_BUILD"
+expect_ok "a build with no creation time is old" older_than_floor ""
+expect_fail "a build made at the floor is not old" older_than_floor "$SECURITY_FLOOR"
+expect_fail "a later build is not old" older_than_floor "$NEW_BUILD"
 
 # --- fetch_verified against a local registry --------------------------------
 
@@ -332,6 +362,93 @@ server.serve_forever()
 		step_match_hub >/dev/null 2>&1
 	)
 	expect_eq "hub does not say: keeps going" "$?" 0
+
+	# --- a hub that asks for a build from before the security floor --------
+
+	# C6 is a genuine GitHub build made before the last runner security fix:
+	# the digest, the revision and the attestation all check out.
+	C6="$(printf '%040d' 6)"
+	CREATED="$OLD_BUILD" publish "$C6-$PLAT" "old build of C6" "$C6"
+
+	# No terminal: the hub's answer alone never installs it, --yes or not.
+	on_terminal() { return 1; }
+	match "$C6" </dev/null
+	expect_eq "hub asks for an old build, no terminal: keeps going" "$?" 0
+	if [ -e "$INSTALLED" ]; then fail "hub asked for an old build, no terminal: it was installed"; else pass; fi
+	printf '%s\n' "$C6" >"$WORK/hub-says"
+	rm -f "$INSTALLED"
+	(
+		DOWNLOADED=1 COMMIT="" FETCHED_COMMIT="$C2" YES=1
+		step_match_hub >"$WORK/match.log" 2>&1 </dev/null
+	)
+	if [ -e "$INSTALLED" ]; then fail "hub asked for an old build, --yes: it was installed"; else pass; fi
+	case "$(cat "$WORK/match.log")" in
+	*"before the last runner security fix"*"--commit $C6"*) pass ;;
+	*) fail "refusing an old build does not say why, or how to install it on purpose: $(cat "$WORK/match.log")" ;;
+	esac
+
+	# At a terminal the person is asked; only a yes installs it.
+	on_terminal() { return 0; }
+	match "$C6" <<<"n"
+	if [ -e "$INSTALLED" ]; then fail "hub asked for an old build, answered no: it was installed"; else pass; fi
+	match "$C6" <<<""
+	if [ -e "$INSTALLED" ]; then fail "hub asked for an old build, answered nothing: it was installed"; else pass; fi
+	match "$C6" <<<"y"
+	expect_eq "hub asked for an old build, answered yes: installed" "$(cat "$INSTALLED" 2>/dev/null)" "old build of C6"
+	on_terminal() { return 1; }
+
+	# A build from after the floor installs without a question, as before.
+	match "$C1" </dev/null
+	expect_eq "hub at a newer build: installed, nothing asked" "$(cat "$INSTALLED" 2>/dev/null)" "build of C1"
+
+	# A re-run (the upgrade path): the installed runner says which commit the
+	# hub runs. An old one is not fetched in its place; the latest build is.
+	rerun() {
+		printf '%s\n' "$1" >"$WORK/hub-says"
+		mkdir -p "$PREFIX"
+		cp "$NV" "$INSTALLED"
+		(
+			COMMIT="$2" STANDALONE=0 BUILT="" HUB_DECLINED=""
+			download_binary >"$WORK/rerun.log" 2>&1 </dev/null
+			printf '%s %s %s\n' "$FETCHED_COMMIT" "$(cat "$BUILT" 2>/dev/null)" "$HUB_DECLINED"
+		)
+		rm -f "$INSTALLED"
+	}
+	expect_eq "re-run, hub at a newer build" "$(rerun "$C1" "")" "$C1 build of C1 "
+	expect_eq "re-run, hub asks for an old build: latest instead" "$(rerun "$C6" "")" "$C2 build of C2 $C6"
+	# --commit is the person's own choice: it installs the old build.
+	expect_eq "re-run, --commit an old build" "$(rerun "$C1" "$C6")" "$C6 old build of C6 "
+	case "$(cat "$WORK/rerun.log")" in
+	*"before the last runner security fix"*) pass ;;
+	*) fail "--commit of an old build does not warn that it is one" ;;
+	esac
+
+	# Once declined, the same answer after the login step is not asked again.
+	printf '%s\n' "$C6" >"$WORK/hub-says"
+	rm -f "$INSTALLED"
+	on_terminal() { return 0; }
+	(
+		DOWNLOADED=1 COMMIT="" FETCHED_COMMIT="$C2" HUB_DECLINED="$C6"
+		step_match_hub >/dev/null 2>&1 <<<"y"
+	)
+	if [ -e "$INSTALLED" ]; then fail "a build declined on the re-run was offered again"; else pass; fi
+	on_terminal() { return 1; }
+
+	# A build whose manifest does not say when it was made counts as old.
+	C8="$(printf '%040d' 8)"
+	CREATED="" publish "$C8-$PLAT" "undated build" "$C8"
+	match "$C8" </dev/null
+	if [ -e "$INSTALLED" ]; then fail "hub asked for an undated build: it was installed"; else pass; fi
+
+	# The latest build is nobody's pick; when it is old the script says so
+	# and goes on (it is all GitHub has).
+	CREATED="$OLD_BUILD" publish "latest-$PLAT" "old latest" "$C2"
+	expect_eq "latest is old: still fetched" "$(rerun "" "")" "$C2 old latest "
+	case "$(cat "$WORK/rerun.log")" in
+	*"before the last runner security fix"*"--from-source"*) pass ;;
+	*) fail "an old latest build is fetched without a warning" ;;
+	esac
+	publish "latest-$PLAT" "build of C2" "$C2"
 fi
 
 # The hub pages the help and the prompts send people to exist: runners are

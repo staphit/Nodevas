@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -192,27 +193,36 @@ func commitRun(ctx context.Context, wt Worktree, message string) commitResult {
 }
 
 // unstageRepoConfig takes the repository's agent config
-// (adapter.RepoConfigPaths, in any letter case: Windows and macOS load
-// .Codex as .codex) back out of the index, as HEAD has it, and returns
-// what it took out. Some of that config runs programs as whoever runs the
-// next agent there (hooks, plugins, MCP servers), and an agent that may only
-// edit files must not hand itself, or the next run on its branch, a shell
-// that way: a revise, a handoff, or an implement or judge at that base
-// loads its branch's config. The files stay in the worktree, for a person to
-// commit if they meant it.
+// (adapter.RepoConfigPaths, by any name the file system takes for it:
+// Windows and macOS load .Codex as .codex, and macOS ſettings.json, with a
+// long s, as settings.json) back out of the index, as HEAD has it, and
+// returns what it took out. So too a symlink on the way to it, and whatever
+// a symlink the commit keeps there leads to (resetRepoConfig). Some of that
+// config runs programs as whoever runs the next agent there (hooks,
+// plugins, MCP servers), and an agent that may only edit files must not
+// hand itself, or the next run on its branch, a shell that way: a revise, a
+// handoff, or an implement or judge at that base loads its branch's config.
+// The files stay in the worktree, for a person to commit if they meant it.
 func unstageRepoConfig(ctx context.Context, dir string) ([]string, error) {
-	specs := []string{"--"}
-	for _, path := range adapter.RepoConfigPaths() {
-		specs = append(specs, ":(icase,literal)"+path)
-	}
-	out, err := git(ctx, dir, append([]string{"diff", "--cached", "--name-only", "-z"}, specs...)...)
+	// Every staged change, a rename as its old and new path, is matched
+	// there: git's own icase pathspecs fold ASCII letters only, and know
+	// nothing of symlinks.
+	out, err := git(ctx, dir, "diff", "--cached", "--name-only", "--no-renames", "-z")
 	if err != nil || out == "" {
 		return nil, err
 	}
-	if _, err := git(ctx, dir, append([]string{"reset", "-q"}, specs...)...); err != nil {
+	staged := strings.Split(strings.TrimRight(out, "\x00"), "\x00")
+	roots, err := resetRepoConfig(ctx, dir, staged, adapter.RepoConfigPaths())
+	if err != nil || len(roots) == 0 {
 		return nil, err
 	}
-	return strings.Split(strings.TrimRight(out, "\x00"), "\x00"), nil
+	var withheld []string
+	for _, path := range staged {
+		if slices.ContainsFunc(roots, func(root string) bool { return repoConfigUnder(path, root) }) {
+			withheld = append(withheld, path)
+		}
+	}
+	return withheld, nil
 }
 
 // commit is commitRun for r, saying in its events what agent config the
@@ -278,6 +288,7 @@ func revParse(ctx context.Context, dir, ref string) (string, error) {
 
 // describeChanges is RunChanges for the run: the commit against its base, or,
 // when there is no commit (it failed), the staged worktree against the base.
+// Files stops at MaxChangedFiles; FilesTotal counts them all.
 func describeChanges(ctx context.Context, dir string, res commitResult, base string) (runnerwire.RunChanges, error) {
 	changes := runnerwire.RunChanges{Commit: res.Commit, Base: base, Files: []runnerwire.FileChange{}}
 	if !res.Changed || res.Base == "" {
@@ -296,11 +307,15 @@ func describeChanges(ctx context.Context, dir string, res commitResult, base str
 	if err != nil {
 		return changes, err
 	}
+	files := parseNameStatus(statuses)
+	// Counted before any cut, so the hub can tell a list that leaves files
+	// out (RunChanges.FilesIncomplete): its checks look for paths in it. A
+	// failure from here on sends no files and this count, which says so.
+	changes.FilesTotal = len(files)
 	numstat, err := git(ctx, dir, diff("--numstat", "-z")...)
 	if err != nil {
 		return changes, err
 	}
-	files := parseNameStatus(statuses)
 	applyNumstat(files, parseNumstat(numstat))
 	for _, f := range files {
 		changes.Additions += f.Additions

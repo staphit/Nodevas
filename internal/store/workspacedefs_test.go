@@ -103,7 +103,8 @@ func TestHoistProjectStatusesLiftsExistingDefinitions(t *testing.T) {
 	story := write("story", []engine.StatusDefinition{
 		{ID: "custom-status-1", Label: "概念節點", Color: "#8b7cf6", Shape: "circle"},
 	})
-	// Same id, different meaning: the first one wins, the other stays local.
+	// Same id, different meanings: neither is lifted, so each project keeps
+	// its own (a shared id would replace the other's at its next save).
 	other := write("other", []engine.StatusDefinition{
 		{ID: "custom-status-1", Label: "待審", Color: "#111", Shape: "square"},
 		{ID: "custom-status-2", Label: "封存", Color: "#222", Shape: "dash"},
@@ -113,18 +114,15 @@ func TestHoistProjectStatusesLiftsExistingDefinitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	shared := LoadWorkspaceStatuses(workspace)
-	if len(shared) != 2 {
-		t.Fatalf("shared = %+v, want 概念節點 and 封存", shared)
-	}
-	if shared[0].Label != "概念節點" || shared[1].Label != "封存" {
-		t.Errorf("shared = %+v", shared)
+	if len(shared) != 1 || shared[0].Label != "封存" {
+		t.Fatalf("shared = %+v, want only 封存", shared)
 	}
 
 	// Running it again adds nothing.
 	if err := HoistProjectStatuses(workspace, []string{story, other}); err != nil {
 		t.Fatal(err)
 	}
-	if again := LoadWorkspaceStatuses(workspace); len(again) != 2 {
+	if again := LoadWorkspaceStatuses(workspace); len(again) != 1 {
 		t.Errorf("second run changed the list: %+v", again)
 	}
 }
@@ -135,7 +133,9 @@ func TestHoistProjectStatusesRejectsNestedProjectSymlink(t *testing.T) {
 	data, err := engine.MarshalGraph(&engine.Graph{
 		Version: 1,
 		UI: &engine.UIState{CustomStatuses: []engine.StatusDefinition{
-			{ID: "custom-status-outside", Label: "outside"},
+			// A complete definition, so the symlink is the only reason left
+			// for not lifting it.
+			{ID: "custom-status-outside", Label: "outside", Shape: "circle"},
 		}},
 	})
 	if err != nil {

@@ -140,7 +140,7 @@ func TestImportCopiesEveryTableAndPreservesIDs(t *testing.T) {
 	ctx := context.Background()
 	root := legacyWorkspace(t, "nodevas-0025.db")
 	target := testpg.New(t)
-	result, err := MaybeImport(ctx, target, root)
+	result, err := MaybeImportAll(ctx, target, root)
 	if err != nil || !result.Imported {
 		t.Fatalf("MaybeImport = %+v, %v", result, err)
 	}
@@ -217,7 +217,7 @@ func TestImportOlderSchemaUsesDefaults(t *testing.T) {
 	ctx := context.Background()
 	root := legacyWorkspace(t, "nodevas-0018.db")
 	target := testpg.New(t)
-	result, err := MaybeImport(ctx, target, root)
+	result, err := MaybeImportAll(ctx, target, root)
 	if err != nil || !result.Imported {
 		t.Fatalf("MaybeImport = %+v, %v", result, err)
 	}
@@ -243,7 +243,7 @@ func TestImportOlderSchemaUsesDefaults(t *testing.T) {
 func TestImportIncludesUncheckpointedWAL(t *testing.T) {
 	root := legacyWorkspace(t, "nodevas-0025.db")
 	target := testpg.New(t)
-	if _, err := MaybeImport(context.Background(), target, root); err != nil {
+	if _, err := MaybeImportAll(context.Background(), target, root); err != nil {
 		t.Fatalf("MaybeImport: %v", err)
 	}
 	var value string
@@ -262,7 +262,7 @@ func TestImportDoesNotModifySource(t *testing.T) {
 	root := legacyWorkspace(t, "nodevas-0025.db")
 	path := SourcePath(root)
 	before := map[string]string{"": sha(t, path), "-wal": sha(t, path+"-wal")}
-	if _, err := MaybeImport(context.Background(), testpg.New(t), root); err != nil {
+	if _, err := MaybeImportAll(context.Background(), testpg.New(t), root); err != nil {
 		t.Fatalf("MaybeImport: %v", err)
 	}
 	for suffix, digest := range before {
@@ -307,7 +307,7 @@ func TestImportIsAtomicOnMidwayFailure(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { testHookAfterTable = nil })
-	if _, err := MaybeImport(context.Background(), target, root); !errors.Is(err, injected) {
+	if _, err := MaybeImportAll(context.Background(), target, root); !errors.Is(err, injected) {
 		t.Fatalf("MaybeImport = %v, want the injected failure", err)
 	}
 	for table, n := range pgCounts(t, target) {
@@ -344,7 +344,7 @@ func TestImportTransactionHasNoRequestTimeouts(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { testHookAfterTable = nil })
-	if _, err := MaybeImport(context.Background(), target, root); err != nil {
+	if _, err := MaybeImportAll(context.Background(), target, root); err != nil {
 		t.Fatalf("MaybeImport: %v", err)
 	}
 	if len(seen) == 0 {
@@ -361,7 +361,7 @@ func TestImportTransactionHasNoRequestTimeouts(t *testing.T) {
 func TestImportRenamesFileAndSidecars(t *testing.T) {
 	root := legacyWorkspace(t, "nodevas-0025.db")
 	path := SourcePath(root)
-	result, err := MaybeImport(context.Background(), testpg.New(t), root)
+	result, err := MaybeImportAll(context.Background(), testpg.New(t), root)
 	if err != nil || !result.Renamed {
 		t.Fatalf("MaybeImport = %+v, %v", result, err)
 	}
@@ -384,7 +384,7 @@ func TestRenameRetriedWhenMarkerExists(t *testing.T) {
 	root := legacyWorkspace(t, "nodevas-0025.db")
 	path := SourcePath(root)
 	target := testpg.New(t)
-	if _, err := MaybeImport(ctx, target, root); err != nil {
+	if _, err := MaybeImportAll(ctx, target, root); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	before := pgCounts(t, target)
@@ -422,7 +422,7 @@ func TestImportIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	root := legacyWorkspace(t, "nodevas-0025.db")
 	target := testpg.New(t)
-	if _, err := MaybeImport(ctx, target, root); err != nil {
+	if _, err := MaybeImportAll(ctx, target, root); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	before := pgCounts(t, target)

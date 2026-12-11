@@ -217,16 +217,37 @@ func countRows(t *testing.T, url, table string) int {
 	return n
 }
 
-// 62.
+// 62. The fixture is a team hub's: it holds two accounts, which serve does
+// not import by itself (a file in a workspace folder can be anyone's). Serve
+// stops before serving and names the import by hand, which takes all of it.
 func TestServeImportsLegacyDBBeforeServing(t *testing.T) {
 	url := testpg.UseEnv(t)
 	root := t.TempDir()
 	legacyFixture(t, root)
-	server := startServe(t, root, isolatedEnv(t, db.URLEnv+"="+url, db.WaitEnv+"=0s"))
+	env := isolatedEnv(t, db.URLEnv+"="+url, db.WaitEnv+"=0s")
+	stopped := startServe(t, root, env)
+	if code := stopped.exit(t, 90*time.Second); code == 0 {
+		t.Fatalf("serve started with a team hub's file it did not import:\n%s", stopped.output.String())
+	}
+	if out := stopped.output.String(); !strings.Contains(out, "nodevas db import-sqlite --project") {
+		t.Fatalf("serve did not say how to import the file:\n%s", out)
+	}
+	if n := countRows(t, url, "accounts"); n != 0 {
+		t.Fatalf("serve stopped but left %d accounts", n)
+	}
+	importCmd := exec.Command(nodevasBinary(t), "db", "import-sqlite", "--project", root)
+	importCmd.Env = env
+	if out, err := importCmd.CombinedOutput(); err != nil {
+		t.Fatalf("db import-sqlite: %v\n%s", err, out)
+	}
+	server := startServe(t, root, env)
 	server.ready(t, 90*time.Second)
 	// The fixture holds two accounts and a setting that lives only in its WAL.
 	if n := countRows(t, url, "accounts"); n != 2 {
 		t.Fatalf("accounts after serve started = %d, want the 2 imported:\n%s", n, server.output.String())
+	}
+	if n := countRows(t, url, "settings"); n != 5 {
+		t.Fatalf("settings = %d, want the file's 5, the one only in its WAL included", n)
 	}
 	if n := countRows(t, url, "legacy_imports"); n != 1 {
 		t.Fatalf("legacy_imports = %d", n)

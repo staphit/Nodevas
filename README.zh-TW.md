@@ -32,7 +32,7 @@ Agent 動態裡的每個 agent、物品、辦公室與機櫃都是按鈕：agent
 
 ## 快速開始
 
-**單機版**：不需要帳號、郵件或兩步驟驗證。需要 Go 1.26.10、Node.js 22 與 Git：
+**單機版**：不需要帳號、郵件或兩步驟驗證。需要 Go 1.26.12、Node.js 22 與 Git：
 
 ```bash
 git clone https://github.com/staphit/Nodevas.git && cd Nodevas
@@ -56,9 +56,10 @@ agent 相關功能一開始是隱藏的。開啟 **設定 → Agent 與 Runner �
 
 - **單機版與桌面版信任這台電腦。** 單機 hub（loopback、沒有 proxy、TLS 或 Access）沒有帳號，所以這台電腦上任何程式（不論哪個使用者）都能連到它，並以你的身分操作。在 app 裡開始的工作不會再詢問，所以在和其他使用者帳號共用的電腦上，那個帳號也能以你的身分啟動 agent。請在只有你一個人使用的電腦上使用；共用的電腦請改用有帳號的團隊 hub。用每次啟動的 token 封住這點是未來可能的改動；需要的話請開 issue。
 - **團隊 hub** 需要帳號、HTTPS 與郵件。決定它信任誰的設定（公開主機名稱、proxy、TLS、Cloudflare Access、Copilot bypass、不在本機的 Copilot 或 SMTP 伺服器）只能來自 `--config`／`NODEVAS_CONFIG`、環境變數或指令列參數，不能寫在工作區自己的 `nodevas.yaml` 裡；見 [Operations](./docs/operations.md#configuration)（英文）。
+- **工作區裡的舊 SQLite 資料庫只帶進內容。** `serve` 自動匯入 PostgreSQL 之前的版本留在工作區的 `.vised/nodevas.db` 時，不會帶進登入狀態、runner、Copilot 設定，以及其他決定 hub 信任誰的設定，並會停止原本還在進行的工作。有帳號的團隊 hub 資料庫，以及資料表結構被手動改過的檔案，只能用 `nodevas db import-sqlite` 匯入，它會帶進全部內容：只對你確定是自己的檔案執行。見 [Operations](./docs/operations.md#database)（英文）。
 - **runner 執行 hub 送來的工作，但只在它自己的限制內。** 只在一台電腦上自己用時，你在 app 裡開始的 run 就是同意；自動開始的 run（自動推進、審查回合、用量上限後接續）若用的是你允許「執行任何指令」的 agent，仍會在 app 裡等你確認。團隊 hub 上，每個 run 都要你在 runner 所在的電腦上同意，hub 永遠不能替你同意。唯讀的 run 保持唯讀；團隊 hub 上能執行任意 shell 指令的 agent 一律留給人決定。自動接受預設關閉：請保持關閉，或只用在你願意讓任何掌控 hub 的人執行的 repo 與 agent 上。
 - **權限轉送是一種取捨。** 打開 `permissionRelay` 後，你按的**允許**會經由 hub 送到 runner，所以被入侵的 hub 可以偽造一個允許。它永遠不會放寬唯讀 run 或 CLI 自己的拒絕規則。它預設關閉；除非你信任這個 hub，否則請保持關閉。
-- **已知限制。** 知道某位成員登入信箱的人，可以靠輸入錯誤的驗證碼，讓那位成員每次有幾分鐘無法登入。在 proxy 後面時，如果 `trusted_proxy` 沒涵蓋那個 proxy，hub 會把 HTTPS 請求當成一般 HTTP：cookie 少了 `Secure`，也不會送出 HSTS。經由本機上不加轉送標頭的 proxy 或通道（純 TCP 通道、預設標頭的 nginx）連到單機版 hub 或 dev server 的人，會被當成你。
+- **已知限制。** 知道某位成員登入信箱的人，可以讓那位成員無法登入：輸入錯誤的驗證碼，每次能擋幾分鐘；替那個信箱要光每小時 12 組驗證碼的額度，每次能擋將近一小時。已經登入的成員會維持登入。在 proxy 後面時，如果 `trusted_proxy` 沒涵蓋那個 proxy，hub 會把 HTTPS 請求當成一般 HTTP：cookie 少了 `Secure`，也不會送出 HSTS。經由本機上不加轉送標頭的 proxy 或通道（純 TCP 通道、預設標頭的 nginx）連到單機版 hub 或 dev server 的人，會被當成你。
 
 ## 延伸閱讀
 

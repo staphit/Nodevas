@@ -125,6 +125,8 @@ func (s *Server) Handler() http.Handler {
 		s.configureStepUp(runsAPI)
 		runsAPI.UseAutoRoute(s.autoRouteRequest)
 		runsAPI.UseRepo(s.repo)
+		// "Any editor reviews" is an editor's: the gate lets a viewer read.
+		runsAPI.UseWritable(s.projectWritable)
 		if s.agents != nil {
 			runsAPI.UseAsks(s.agents)
 		}

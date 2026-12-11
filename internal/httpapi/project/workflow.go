@@ -18,13 +18,8 @@ import (
 
 	"nodevas/internal/engine"
 	"nodevas/internal/httpapi/httpx"
-	"nodevas/internal/locale"
 	"nodevas/internal/store"
 )
-
-var statusShapes = map[string]bool{
-	"circle": true, "square": true, "diamond": true, "triangle": true, "dash": true,
-}
 
 // hoisted maps a workspace to the project list whose local states were last
 // lifted into the shared file by this process. The lift is idempotent, but it
@@ -80,43 +75,11 @@ func (a *API) PutWorkspaceStatuses(c *gin.Context) {
 	if !httpx.DecodeJSON(c, &body) {
 		return
 	}
-	if len(body.CustomStatuses) > store.MaxWorkspaceStatuses {
-		httpx.Err(c, http.StatusBadRequest, locale.Errorf(
-			"too many shared statuses (at most %d)", "共用狀態過多（上限 %d）", store.MaxWorkspaceStatuses))
+	// The same rule a project's own graph is held to (store.CheckStatusDefinition),
+	// since project states are lifted into this list.
+	if err := store.ValidateWorkspaceStatuses(body.CustomStatuses); err != nil {
+		httpx.Err(c, http.StatusBadRequest, err)
 		return
-	}
-	seenID := map[string]bool{}
-	seenLabel := map[string]bool{}
-	for _, definition := range body.CustomStatuses {
-		if !strings.HasPrefix(definition.ID, "custom-status-") ||
-			!engine.ValidNodeID(definition.ID) {
-			httpx.Err(c, http.StatusBadRequest,
-				locale.Errorf("invalid status id: %q", "狀態代號無效：%q", definition.ID))
-			return
-		}
-		label := strings.TrimSpace(definition.Label)
-		if label == "" || len(label) > 128 {
-			httpx.Err(c, http.StatusBadRequest,
-				locale.Errorf("status “%s” has an empty or too long name", "狀態「%s」的名稱空白或過長", definition.ID))
-			return
-		}
-		if !statusShapes[definition.Shape] {
-			httpx.Err(c, http.StatusBadRequest,
-				locale.Errorf("unsupported shape: %q", "不支援的圖形：%q", definition.Shape))
-			return
-		}
-		if seenID[definition.ID] {
-			httpx.Err(c, http.StatusBadRequest,
-				locale.Errorf("duplicate status id: %q", "重複的狀態代號：%q", definition.ID))
-			return
-		}
-		lowered := strings.ToLower(label)
-		if seenLabel[lowered] {
-			httpx.Err(c, http.StatusBadRequest, locale.Errorf("duplicate status name: %q", "重複的狀態名稱：%q", label))
-			return
-		}
-		seenID[definition.ID] = true
-		seenLabel[lowered] = true
 	}
 	if err := store.SaveWorkspaceStatuses(a.pm.Workspace(), body.CustomStatuses); err != nil {
 		httpx.Err(c, http.StatusInternalServerError, err)

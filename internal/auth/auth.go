@@ -379,17 +379,23 @@ func ClientIP(r *http.Request) string {
 	if !isTrustedProxy(peer) {
 		return client.String()
 	}
-	forwarded := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	// The chain is every X-Forwarded-For line in order, as if they were one.
+	// A proxy such as HAProxy (option forwardfor) adds its own line after the
+	// client's instead of extending it; reading only the first line would
+	// hand back an address the client wrote.
+	forwarded := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 	for index := len(forwarded) - 1; index >= 0; index-- {
 		value := strings.TrimSpace(forwarded[index])
 		if value == "" {
 			return peer.String()
 		}
 		candidate, err := netip.ParseAddr(value)
-		if err != nil {
+		if err != nil || candidate.Zone() != "" {
 			// A trusted edge must overwrite, not append arbitrary malformed
 			// values. Collapse to the proxy bucket instead of letting the client
-			// choose a limiter identity from the remaining list.
+			// choose a limiter identity from the remaining list. An IPv6 zone
+			// names an interface on whichever machine wrote it, never a client,
+			// and is free text of any length, so it is refused the same way.
 			return peer.String()
 		}
 		client = candidate.Unmap()

@@ -29,6 +29,14 @@ git --git-dir=<專案>/.vised/git log --stat
 
 Nodevas 執行 git 時，完全不套用這台機器的 git 設定：不讀全域設定，也不跑 hook、不簽章、不使用密碼輔助程式。
 
+`.vised/git` 是跟著專案資料夾一起來的：別人 clone 或分享的資料夾可能自帶一個，專案所在的程式 repo 在 pull 時也可能把它換掉。Nodevas 只照單接受裡面的 commit 和分支。每次在這裡執行 git 指令之前（包括備份推送），它會先做三件事：
+
+- 把 repo 的 `config` 和 `info/exclude` 寫回 Nodevas 自己的版本。所以裡面預先放好的設定（filter、include、網址改寫）都不會生效，reflog 也維持關閉。
+- 刪掉 Nodevas 從來不寫的東西：`info/attributes`、`objects/info/alternates`、`commondir`、`logs`、`worktrees`、`rr-cache` 和 `modules`（子模組的 git 資料夾）。
+- 只要在 git 會透過它寫入或刪除的位置發現連結，就把連結刪掉。如果 `.vised`、`.vised/git`、`HEAD`、`refs` 底下的資料夾或檔案，或物件庫的某個資料夾是連結，Nodevas 會拒絕使用這份歷史，並說明原因。
+
+Nodevas 的 git 指令也從不進入子模組（submodule），即使專案的 `.gitmodules` 這樣要求也一樣。Git 分頁的狀態檢查和備份時的 fetch 都會略過子模組，所以專案資料夾裡其他 repo 的設定永遠不會生效，備份用的 token 也不會從那裡送出去。
+
 垃圾桶仍然在 `.vised/trash/` 另外保留副本。
 
 ## 備份到 git 遠端

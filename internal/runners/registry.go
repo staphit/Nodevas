@@ -190,6 +190,8 @@ func (r *Registry) scan(row interface{ Scan(...any) error }) (runnerwire.Runner,
 	if info != "" {
 		var parsed runnerwire.Info
 		if json.Unmarshal([]byte(info), &parsed) == nil {
+			// A row stored before SetHello cleaned remotes.
+			parsed.Repos = publicRepos(parsed.Repos)
 			out.Info = &parsed
 		}
 	}
@@ -412,25 +414,58 @@ func ValidateInfo(info runnerwire.Info) error {
 	return nil
 }
 
-// SetHello stores a runner's latest description and marks it seen.
+// publicRepos is repos with each origin URL stripped of the credentials a
+// clone URL can carry (runnerwire.PublicRemote), in a new slice. A runner
+// strips them itself; an older one sends them as git prints them, and every
+// administrator sees every runner's repos.
+func publicRepos(repos []runnerwire.Repo) []runnerwire.Repo {
+	if repos == nil {
+		return nil
+	}
+	out := make([]runnerwire.Repo, len(repos))
+	for i, repo := range repos {
+		repo.Remote = runnerwire.PublicRemote(repo.Remote)
+		out[i] = repo
+	}
+	return out
+}
+
+// SetHello stores a runner's latest description and marks it seen. Only a
+// description that differs from the stored one is news: a runner may say
+// hello as often as it likes, and each change sends every browser on the hub
+// to refetch the runner list, so the same hello again only marks it seen, as
+// a ping does.
 func (r *Registry) SetHello(ctx context.Context, id string, info runnerwire.Info) error {
 	if err := ValidateInfo(info); err != nil {
 		return err
 	}
+	info.Repos = publicRepos(info.Repos)
 	raw, err := json.Marshal(info)
 	if err != nil {
 		return err
 	}
+	// Compared in the statement that writes, not read first: two connections
+	// of one runner racing (the one being replaced and its successor) still
+	// leave the last hello stored.
 	result, err := r.db.ExecContext(ctx,
-		`UPDATE runners SET info = ?, last_seen_at = ? WHERE id = ? AND revoked_at = ''`,
-		string(raw), r.stamp(), id)
+		`UPDATE runners SET info = ?, last_seen_at = ? WHERE id = ? AND revoked_at = '' AND info <> ?`,
+		string(raw), r.stamp(), id, string(raw))
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err == nil && n > 0 {
+		r.changed()
+		return nil
+	}
+	// Nothing new, or no such runner: the touch tells which.
+	result, err = r.db.ExecContext(ctx,
+		`UPDATE runners SET last_seen_at = ? WHERE id = ? AND revoked_at = ''`, r.stamp(), id)
 	if err != nil {
 		return err
 	}
 	if n, err := result.RowsAffected(); err == nil && n == 0 {
 		return ErrNotFound
 	}
-	r.changed()
 	return nil
 }
 

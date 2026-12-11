@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"nodevas/internal/pathfold"
 	"nodevas/internal/runnerwire"
 )
 
@@ -266,10 +267,10 @@ func throughMountPoint(root, target string) bool {
 }
 
 // gitPath reports whether rel is in a .git directory: the repo's own or a
-// nested checkout's.
+// nested checkout's, by any name the file system takes for it (pathfold).
 func gitPath(rel string) bool {
 	for _, seg := range strings.Split(rel, "/") {
-		if strings.EqualFold(seg, ".git") {
+		if pathfold.Equal(seg, ".git") {
 			return true
 		}
 	}
@@ -299,7 +300,7 @@ func listRepo(root, rel string) (runnerwire.RepoListing, error) {
 	out := runnerwire.RepoListing{Path: clean, Entries: []runnerwire.RepoEntry{}}
 	for _, e := range entries {
 		name := e.Name()
-		if strings.EqualFold(name, ".git") {
+		if gitPath(name) {
 			continue
 		}
 		if secretName(name) {

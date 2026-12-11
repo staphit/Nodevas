@@ -686,7 +686,8 @@ func helloInfo(cfg *Config, agents []runnerwire.Agent, local *runnerwire.LLMInfo
 }
 
 // helloRepos is the hello's repos: whether a repo has a test command, never
-// the command itself.
+// the command itself, and the origin URL without credentials
+// (runnerwire.PublicRemote), however an older runner saved it.
 func helloRepos(cfg *Config) []runnerwire.Repo {
 	repos := append([]runnerwire.Repo{}, cfg.Repos...)
 	if len(repos) > runnerwire.MaxRepos {
@@ -695,6 +696,7 @@ func helloRepos(cfg *Config) []runnerwire.Repo {
 	for i := range repos {
 		command, _ := cfg.RepoTestCommand(repos[i].ID)
 		repos[i].Verify = len(command) > 0
+		repos[i].Remote = runnerwire.PublicRemote(repos[i].Remote)
 	}
 	return repos
 }
@@ -756,7 +758,9 @@ func InspectRepo(ctx context.Context, cmds CommandRunner, path string) (runnerwi
 	}
 	repo := runnerwire.Repo{ID: RepoID(top), Name: filepath.Base(top), Path: top}
 	if remote, err := cmds.Run(ctx, git, "-C", top, "remote", "get-url", "origin"); err == nil {
-		repo.Remote = firstLine(remote)
+		// A clone URL may carry a token (https://user:token@host/…); the
+		// repo goes to the hub in every hello, so it is saved without one.
+		repo.Remote = runnerwire.PublicRemote(firstLine(remote))
 	}
 	return repo, nil
 }

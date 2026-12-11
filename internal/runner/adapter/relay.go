@@ -86,8 +86,10 @@ type PermissionDecision struct {
 	// ForRun: the person allowed this tool for the rest of the run.
 	ForRun bool
 	// RunScope is what ForRun covers, the hub's runScope: "tool" the whole
-	// tool, "command" this shell command only, "once" this call only; ""
-	// when the hub did not say. Only "tool" reaches past this call's input.
+	// tool, "command" this shell command only, "call" this exact call only,
+	// "worktree" a file tool's files in the run's worktree only, "once" this
+	// call only; "" when the hub did not say. Only "tool" covers the tool
+	// whole, so only it may become a rule of the CLI's own.
 	RunScope string
 	// Reason says why not, for the agent, when !Allow.
 	Reason string

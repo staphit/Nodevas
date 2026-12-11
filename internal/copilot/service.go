@@ -41,6 +41,10 @@ var (
 	ErrUnavailable = errors.New("the copilot is unavailable")
 	// ErrBridge wraps a failure to open the in-process tool session (502).
 	ErrBridge = errors.New("the copilot could not reach its tools")
+	// ErrProjectDenied is a conversation's project its account may not
+	// read, or one that does not exist (403, as the members gate answers
+	// both).
+	ErrProjectDenied = errors.New("you are not a member of this project")
 )
 
 // Defaults for the waits and bounds the spec fixes.
@@ -124,14 +128,20 @@ type Options struct {
 	// revise_goal is offered only with both (and the follow-up hooks above).
 	//
 	// SkipTask sets a task's status to skipped with a note; NoteTask appends
-	// a dated note to a task's body under "Revisions" (AppendRevision), as
-	// the account.
-	SkipTask func(ctx context.Context, project, nodeID, by, note string) error
-	NoteTask func(ctx context.Context, project, nodeID, accountID, note string) error
+	// a dated note to a task's body under "Revisions" (AppendRevision). Both
+	// write as as (revisionActor), which names who to record.
+	SkipTask func(ctx context.Context, project, nodeID string, as identity.Actor, note string) error
+	NoteTask func(ctx context.Context, project, nodeID string, as identity.Actor, note string) error
 	// MayWork reports whether an account may still change a project
 	// (internal/members); a follow-up for an owner who may not is dropped.
 	// An error means it could not tell. Nil: always.
 	MayWork func(ctx context.Context, project, accountID string) (bool, error)
+	// MayRead reports whether an account may read a project
+	// (internal/members); a name that does not resolve may not be. A
+	// conversation is pinned only to a project its account may read, and
+	// its turns run there only while it still may. An error means it could
+	// not tell. Nil: always.
+	MayRead func(ctx context.Context, project, accountID string) (bool, error)
 }
 
 // Service is the copilot. One per server.
@@ -288,7 +298,32 @@ func (s *Service) CreateConversation(ctx context.Context, actor identity.Actor, 
 	if !mode.Valid() {
 		return Conversation{}, fmt.Errorf("%w: unknown mode %q", ErrInvalid, mode)
 	}
-	return s.store.CreateConversation(ctx, actor.ID, strings.TrimSpace(project), mode)
+	project = strings.TrimSpace(project)
+	// The project may come from the request body, which the members gate
+	// never sees: a name the caller may not read would otherwise have every
+	// turn's tokens counted in that project's usage report.
+	if err := s.checkProject(ctx, project, actor.ID); err != nil {
+		return Conversation{}, err
+	}
+	return s.store.CreateConversation(ctx, actor.ID, project, mode)
+}
+
+// checkProject refuses a project accountID may not read (Options.MayRead)
+// with ErrProjectDenied, or returns what kept it from telling. No project
+// is the account's own current one, which every tool call resolves through
+// the members gate anyway.
+func (s *Service) checkProject(ctx context.Context, project, accountID string) error {
+	if project == "" || s.opts.MayRead == nil {
+		return nil
+	}
+	may, err := s.opts.MayRead(ctx, project, accountID)
+	if err != nil {
+		return fmt.Errorf("copilot: check access to the conversation's project: %w", err)
+	}
+	if !may {
+		return ErrProjectDenied
+	}
+	return nil
 }
 
 // Conversation returns one of the caller's conversations with its transcript.

@@ -61,8 +61,10 @@ func TestCutToolInputIsFlaggedAndAllowedOnce(t *testing.T) {
 		}
 
 		// A whole input is not flagged, and its JSON leaves the field out.
-		whole, done := startAsk(t, hub, shellIn("Edit", `{"file_path":"c.go"}`, "Edit c.go?"), 5*time.Second)
-		if whole.ToolInputTruncated || whole.RunScope() != RunScopeTool {
+		wholeIn := shellIn("Edit", `{"file_path":"c.go"}`, "Edit c.go?")
+		wholeIn.ToolPathInWorktree = true
+		whole, done := startAsk(t, hub, wholeIn, 5*time.Second)
+		if whole.ToolInputTruncated || whole.RunScope() != RunScopeWorktree {
 			t.Fatalf("whole input = %+v (scope %q)", whole, whole.RunScope())
 		}
 		if raw, _ := json.Marshal(whole); strings.Contains(string(raw), "toolInputTruncated") {
@@ -75,41 +77,45 @@ func TestCutToolInputIsFlaggedAndAllowedOnce(t *testing.T) {
 	})
 }
 
-// "Allow Write for the rest of this run" allows every Write, whatever its
-// input: a later Write too big to show whole is still allowed without asking,
-// and one already waiting is released. Only the cut ask's own allow stays
-// once; a cut shell command is never covered by an allow of another command.
+// "Allow WebFetch for the rest of this run" allows every WebFetch, whatever
+// its input: a later one too big to show whole is still allowed without
+// asking, and one already waiting is released. Only the cut ask's own allow
+// stays once; a cut shell command is never covered by an allow of another
+// command.
 func TestToolWideAllowCoversCutInputs(t *testing.T) {
 	eachHub(t, func(t *testing.T, hub *Hub) {
 		ctx := context.Background()
 		alice := Viewer{ID: "alice"}
 		registerRun(t, hub, "r1", "app-claude-r1", "run-1")
-		big := `{"file_path":"big.txt","content":"` + strings.Repeat("x", 5*1024) + `"}`
+		big := `{"url":"https://example.com/big","prompt":"` + strings.Repeat("x", 5*1024) + `"}`
 
-		// A cut Write waiting when the person allows Write for the run.
-		waiting, doneWaiting := startAsk(t, hub, shellIn("Write", big, "Write big.txt first?"), 5*time.Second)
+		// A cut WebFetch waiting when the person allows WebFetch for the run.
+		waiting, doneWaiting := startAsk(t, hub, shellIn("WebFetch", big, "Fetch big first?"), 5*time.Second)
 		if !waiting.ToolInputTruncated || waiting.RunScope() != RunScopeOnce {
-			t.Fatalf("waiting cut Write: truncated %v, scope %q", waiting.ToolInputTruncated, waiting.RunScope())
+			t.Fatalf("waiting cut WebFetch: truncated %v, scope %q", waiting.ToolInputTruncated, waiting.RunScope())
 		}
-		small, done := startAsk(t, hub, shellIn("Write", `{"file_path":"a.txt","content":"hi"}`, "Write a.txt?"), 5*time.Second)
+		small, done := startAsk(t, hub, shellIn("WebFetch", `{"url":"https://example.com/a","prompt":"hi"}`, "Fetch a?"), 5*time.Second)
+		if small.RunScope() != RunScopeTool {
+			t.Fatalf("WebFetch run scope = %q, want %q", small.RunScope(), RunScopeTool)
+		}
 		if _, err := hub.AnswerWith(ctx, "alpha", small.ID, AnswerInput{Decision: DecisionApproveRun}, alice); err != nil {
 			t.Fatal(err)
 		}
 		waitDecided(t, done)
 		if got := waitDecided(t, doneWaiting); got.Status != AskApproved || got.Note != AllowedForRunNote {
-			t.Fatalf("the waiting cut Write: status %q note %q, want allowed for this run", got.Status, got.Note)
+			t.Fatalf("the waiting cut WebFetch: status %q note %q, want allowed for this run", got.Status, got.Note)
 		}
 
 		// Cut by the hub, and cut by whoever relayed it.
-		runnerCut := shellIn("Write", `{"file_path":"c.txt","content":"start of`, "Write c.txt?")
+		runnerCut := shellIn("WebFetch", `{"url":"https://example.com/c","prompt":"start of`, "Fetch c?")
 		runnerCut.ToolInputTruncated = true
-		for name, in := range map[string]AskInput{"hub cut": shellIn("Write", big, "Write b.txt?"), "runner cut": runnerCut} {
+		for name, in := range map[string]AskInput{"hub cut": shellIn("WebFetch", big, "Fetch b?"), "runner cut": runnerCut} {
 			got, err := hub.CreateAndWait(ctx, in, 5*time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got.Status != AskApproved || got.Note != AllowedForRunNote || !got.ToolInputTruncated {
-				t.Fatalf("%s Write after a run-wide allow: status %q note %q truncated %v, want allowed for this run", name, got.Status, got.Note, got.ToolInputTruncated)
+				t.Fatalf("%s WebFetch after a run-wide allow: status %q note %q truncated %v, want allowed for this run", name, got.Status, got.Note, got.ToolInputTruncated)
 			}
 		}
 

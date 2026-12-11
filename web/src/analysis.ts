@@ -73,12 +73,17 @@ const active = new Set<Status>(["started", "in_progress", "done", "failed"]);
  * whatever depends on it instead of blocking it. `done` and `skipped` always
  * do — and so does `deprecated`, which is work that was dropped rather than
  * finished. A project-defined state does when it is marked settled.
+ *
+ * Only a custom state can be defined that way, as in internal/engine Settled:
+ * a definition named after a built-in status ("ready", "in_progress") is
+ * ignored, or every untouched node would count as finished.
  */
 export function isSettledStatus(
   status: Status,
   definitions: StatusDefinition[] = [],
 ): boolean {
   if (builtinSettled.has(status)) return true;
+  if (!status.startsWith("custom-status-") || status === "custom-status-") return false;
   return definitions.some((definition) => definition.id === status && definition.settled);
 }
 

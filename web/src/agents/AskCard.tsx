@@ -89,6 +89,8 @@ type Translate = (key: string, values?: Record<string, string | number>) => stri
 /** The "allow for this run" button's label: what it covers. */
 function allowRunLabel(t: Translate, ask: Pick<AgentAsk, "runScope" | "tool">): string {
   if (ask.runScope === "command") return t("agents.ask.allowRunCommand");
+  if (ask.runScope === "call") return t("agents.ask.allowRunCall");
+  if (ask.runScope === "worktree") return t("agents.ask.allowRunWorktree", { tool: ask.tool || "tool" });
   if (ask.runScope === "tool") return t("agents.ask.allowRunTool", { tool: ask.tool || "tool" });
   return t("agents.ask.allowRun");
 }
@@ -96,8 +98,37 @@ function allowRunLabel(t: Translate, ask: Pick<AgentAsk, "runScope" | "tool">): 
 /** A permission prompt allowed for the rest of its run, as it settled. */
 function allowedRunLabel(t: Translate, ask: Pick<AgentAsk, "runScope" | "tool">): string {
   if (ask.runScope === "command") return t("agents.ask.statusAllowedRunCommand");
+  if (ask.runScope === "call") return t("agents.ask.statusAllowedRunCall");
+  if (ask.runScope === "worktree") return t("agents.ask.statusAllowedRunWorktree", { tool: ask.tool || "tool" });
   if (ask.runScope === "tool") return t("agents.ask.statusAllowedRunTool", { tool: ask.tool || "tool" });
   return t("agents.ask.statusAllowedRun");
+}
+
+/** Whether a permission prompt's input names a file the call writes (the
+ * file_path, notebook_path or path a file tool takes). */
+function namesAFile(input: string | undefined): boolean {
+  if (!input) return false;
+  try {
+    const fields: unknown = JSON.parse(input);
+    if (!fields || typeof fields !== "object") return false;
+    return ["file_path", "notebook_path", "path"].some(
+      (key) => typeof (fields as Record<string, unknown>)[key] === "string",
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** What a pending permission prompt's "allow for this run" reaches, said
+ * next to its buttons, or "" when the label says it all. A file tool's allow
+ * covers the run's own copy only, so the person knows a file anywhere else
+ * asks again; a prompt that can be allowed once only says why. */
+function runScopeNote(t: Translate, ask: Pick<AgentAsk, "runScope" | "toolInput">, canAllowRun: boolean): string {
+  if (ask.runScope === "worktree" && canAllowRun) return t("agents.ask.runScopeWorktreeNote");
+  if (ask.runScope === "once") {
+    return t(namesAFile(ask.toolInput) ? "agents.ask.runScopeOnceFile" : "agents.ask.runScopeOnceCall");
+  }
+  return "";
 }
 
 /** The hub refuses a longer answer (agents.MaxAskAnswerRunes). */
@@ -128,8 +159,17 @@ export function AskCard({
   const inputCut = kind === "permission" && toolInputCut(ask);
   // The hub remembers "allow for this run" per run: outside one it would
   // allow this prompt alone, while the card claimed more. A runScope of
-  // "once" (a shell command cut to fit) is the same: nothing to remember.
+  // "once" (an input cut to fit, or a file outside the run's own copy) is
+  // the same: nothing to remember.
   const canAllowRun = Boolean(ask.runId) && !inputCut && ask.runScope !== "once";
+  const scopeNote =
+    kind === "permission" && isPending && canAnswer && Boolean(ask.runId) && !inputCut
+      ? runScopeNote(t, ask, canAllowRun)
+      : "";
+  // An ask about a peer's message sends the decision on to that message's
+  // sender as the person's verified decision: the person answering is told
+  // so, and to whom, before they answer (the hub lists the message to them).
+  const forwards = kind !== "permission" && Boolean(ask.aboutMsgId) && isPending && canAnswer;
 
   useEffect(() => {
     if (!isPending) return;
@@ -238,6 +278,15 @@ export function AskCard({
         <p className="agent-ask-cut-warning" role="alert">
           {t("agents.ask.inputCut")}
         </p>
+      )}
+      {scopeNote && <p className="agent-ask-scope-note">{scopeNote}</p>}
+      {forwards && (
+        <div className="agent-ask-about">
+          <p className="agent-ask-about-to">
+            {ask.about ? t("agents.ask.aboutForwardTo", { to: ask.about.to }) : t("agents.ask.aboutForwardUnknown")}
+          </p>
+          {ask.about && <blockquote className="agent-ask-about-body">{ask.about.body}</blockquote>}
+        </div>
       )}
 
       {!isPending ? (

@@ -195,6 +195,24 @@ func ValidateGraphForStorage(g *engine.Graph) error {
 			planStatuses[status] = struct{}{}
 			planStatusLabels[normalizedLabel] = struct{}{}
 		}
+		// Lifecycle states follow the workspace vocabulary's rule, because
+		// HoistProjectStatuses lifts a project's own states into it. Names may
+		// repeat here: the graph being saved has the shared states merged in,
+		// and a project keeps its own state when the shared list already has
+		// one by that name.
+		if len(g.UI.CustomStatuses) > maxGraphCustomStatuses {
+			return locale.Errorf("graph has too many lifecycle statuses (maximum %d)", "圖的生命週期狀態太多（最多 %d 個）", maxGraphCustomStatuses)
+		}
+		customStatusIDs := make(map[string]struct{}, len(g.UI.CustomStatuses))
+		for _, definition := range g.UI.CustomStatuses {
+			if err := CheckStatusDefinition(definition); err != nil {
+				return err
+			}
+			if _, exists := customStatusIDs[definition.ID]; exists {
+				return locale.Errorf("duplicate status id: %q", "重複的狀態代號：%q", definition.ID)
+			}
+			customStatusIDs[definition.ID] = struct{}{}
+		}
 		if len(g.UI.LogicGates) > maxLogicGates {
 			return locale.Errorf("graph has too many logic gates (maximum %d)", "圖的邏輯閘太多（最多 %d 個）", maxLogicGates)
 		}

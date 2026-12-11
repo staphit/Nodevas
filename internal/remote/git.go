@@ -442,7 +442,13 @@ func (s *gitSession) compare(ctx context.Context, p gitProject, remote string) (
 	}
 	if _, err := runGit(ctx, p.repo, nil, "cat-file", "-e", remote+"^{commit}"); err != nil {
 		tracking := gitTrackingPrefix + strings.TrimPrefix(p.branch, gitBranchPrefix)
-		if _, err := s.run(ctx, p.repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+		// No submodules: the history never has one, but its index and the
+		// project's .gitmodules come with the project folder, and could
+		// have this fetch go on into one. That runs git in a folder Nodevas
+		// does not keep (.vised/git/modules/<name>, or a repository in the
+		// project), with its config, and with this session's token. The
+		// flag, unlike any config, also overrides the .gitmodules.
+		if _, err := s.run(ctx, p.repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
 			s.target.url, "+refs/heads/"+p.branch+":"+tracking); err != nil {
 			return remote, "", err
 		}

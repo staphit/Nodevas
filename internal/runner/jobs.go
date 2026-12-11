@@ -340,6 +340,13 @@ func (j *jobs) checkLocked(job *runnerwire.Job, cfg *Config) (runnerwire.Repo, s
 	if j.c.adapterUnder(cfg, job.Agent) == nil {
 		return repo, runnerwire.DeclineAgentMissing, fmt.Sprintf("agent %q not supported yet", job.Agent)
 	}
+	// A review, plan or judge run is read only, so headless only, as the hub
+	// itself starts them: at an agent's terminal the owner's own permission
+	// mode applies, and whoever types (the hub too, with remote typing) can
+	// approve past it, while the offer says the run changes nothing.
+	if job.Mode != runnerwire.ModeHeadless && adapter.ReadOnly(*job) {
+		return repo, other, fmt.Sprintf("a %s run is headless", job.Kind)
+	}
 	// W2.5: interactive runs (interactive.go).
 	if reason := j.checkMode(job, cfg); reason != "" {
 		if job.Mode == runnerwire.ModeInteractive && !cfg.InteractiveOn() {

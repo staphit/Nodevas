@@ -48,6 +48,10 @@ type Session struct {
 type loginBucket struct {
 	at      []time.Time
 	touched time.Time
+	// window is the longest window the bucket has been charged under. The
+	// sweep keeps the bucket for that long after its last charge, so an
+	// hourly budget is not forgotten after a few quiet minutes.
+	window time.Duration
 }
 
 // SessionAuth is the authenticator for a server other machines can reach:
@@ -503,16 +507,33 @@ func (a *SessionAuth) chargeLocked(charges []rateCharge, now time.Time) bool {
 		}
 		bucket.at = append(bucket.at, now)
 		bucket.touched = now
+		if item.window > bucket.window {
+			bucket.window = item.window
+		}
 	}
 	return true
 }
 
+// overlongSource is the one bucket every source too long to be an address
+// shares.
+const overlongSource = "overlong"
+
+// normalizeSource is the per-source bucket key, and "" only for no source at
+// all (a caller with no request, such as Login). A source that is still too
+// long once keyed is not an address anybody connects from; it shares one
+// bucket rather than skipping the per-source budget, so no value a client
+// can get here buys a way around it.
 func normalizeSource(source string) string {
 	source = strings.TrimSpace(source)
-	if source == "" || len(source) > 64 {
+	if source == "" {
 		return ""
 	}
-	return SourceKey(source)
+	// SourceKey first: it drops an IPv6 zone, which is free text of any
+	// length, and keys the address by its /64.
+	if key := SourceKey(source); len(key) <= 64 {
+		return key
+	}
+	return overlongSource
 }
 
 func (a *SessionAuth) recentAttemptsLocked(key string, window time.Duration, now time.Time) []time.Time {
@@ -531,10 +552,15 @@ func (a *SessionAuth) recentAttemptsLocked(key string, window time.Duration, now
 	return kept
 }
 
+// sweepAttemptsLocked drops the buckets none of whose attempts count any
+// more: each is kept until its own window has passed since its last charge.
+// One shared cutoff would be wrong for the longer budgets. A refused request
+// charges nothing, so an address that has used up its hourly passcodes would
+// otherwise only have to keep quiet for the shorter window to start a fresh
+// hour.
 func (a *SessionAuth) sweepAttemptsLocked(now time.Time) {
-	cutoff := now.Add(-loginUserWindow)
 	for key, bucket := range a.attempts {
-		if bucket.touched.Before(cutoff) {
+		if bucket.touched.Before(now.Add(-bucket.window)) {
 			delete(a.attempts, key)
 		}
 	}

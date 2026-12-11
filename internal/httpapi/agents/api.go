@@ -17,6 +17,7 @@ import (
 	"nodevas/internal/auth"
 	"nodevas/internal/engine"
 	"nodevas/internal/httpapi/httpx"
+	"nodevas/internal/identity"
 	"nodevas/internal/locale"
 	"nodevas/internal/project"
 	"nodevas/internal/usage"
@@ -130,10 +131,18 @@ func (a *API) liveClaimsAndUsers(r *http.Request) ([]agents.ClaimInfo, []engine.
 	}
 	claims := make([]agents.ClaimInfo, 0, len(rawClaims))
 	for _, c := range rawClaims {
+		// The account that took the claim, as resolveActor names a
+		// session's: on a standalone hub everything is the local user's,
+		// and a session goes by what its client attributes it to.
+		account := strings.TrimSpace(c.Account)
+		if account == identity.Local.ID {
+			account = ""
+		}
 		claims = append(claims, agents.ClaimInfo{
 			NodeID: c.NodeID,
 			Title:  titles[c.NodeID],
 			Owner:  c.Owner,
+			Actor:  account,
 		})
 	}
 	return claims, users
@@ -196,6 +205,12 @@ func (a *API) getRoster(c *gin.Context) {
 	sessions := a.hub.ListSessions(projectKey, filter, all, claims)
 	if sessions == nil {
 		sessions = []agents.Session{}
+	}
+	// Agents read this as list_team, and a nodevas mcp from before list_team
+	// escaped peer text shows it as is: what a session says about itself
+	// cannot forge a tag of the hub's here either.
+	for i := range sessions {
+		sessions[i] = sessions[i].WithTrustMarkersEscaped()
 	}
 	if users == nil {
 		users = []engine.User{}
@@ -499,6 +514,13 @@ func (a *API) postInbox(c *gin.Context) {
 	if msgs == nil {
 		msgs = []agents.Message{}
 	}
+	// Agents read their mail here (check_inbox, the hooks; the web panel
+	// reads /messages). Their nodevas mcp escapes peer text, but one from
+	// before it escaped every look-alike spelling does not, so the mail
+	// leaves the hub escaped (escaping twice changes nothing).
+	for i := range msgs {
+		msgs[i] = msgs[i].WithTrustMarkersEscaped()
+	}
 	c.JSON(http.StatusOK, map[string]any{
 		"messages": msgs,
 	})
@@ -520,6 +542,9 @@ func (a *API) getAsks(c *gin.Context) {
 	for i := range asks {
 		asks[i] = viewer.Shown(asks[i])
 	}
+	// The person answering sees where an ask about a peer's message sends
+	// their decision, and what that message said.
+	a.hub.WithAbout(c.Request.Context(), projectKey, asks, viewer)
 	c.JSON(http.StatusOK, map[string]any{"asks": asks})
 }
 
@@ -540,6 +565,9 @@ func (a *API) postAsk(c *gin.Context) {
 
 		// ToolInputTruncated: the relay cut toolInput to fit.
 		ToolInputTruncated bool `json:"toolInputTruncated"`
+		// ToolPathInWorktree: the relay found every file the call writes
+		// inside the run's worktree (agents.AskInput.ToolPathInWorktree).
+		ToolPathInWorktree bool `json:"toolPathInWorktree"`
 	}
 	if !httpx.DecodeJSONLimit(c, &body, maxAskBody) {
 		return
@@ -582,6 +610,7 @@ func (a *API) postAsk(c *gin.Context) {
 		ToolInput:   body.ToolInput,
 		// The hub ORs in its own cut.
 		ToolInputTruncated: body.ToolInputTruncated,
+		ToolPathInWorktree: body.ToolPathInWorktree,
 
 		// The run is the transport's word, never the body's: an allow for
 		// the run is keyed on it.

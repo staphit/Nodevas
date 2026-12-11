@@ -105,13 +105,13 @@ func TestRunTimelineSkipsPromptsAllowedWithoutAsking(t *testing.T) {
 		alice := Viewer{ID: "alice"}
 		registerRun(t, hub, "r1", "app-claude-r1", "run-1")
 
-		first, done := startAsk(t, hub, shellIn("Edit", `{"file_path":"a.go"}`, "Edit a.go?"), 5*time.Second)
+		first, done := startAsk(t, hub, secfixAgentAsksVouched(shellIn("Edit", `{"file_path":"a.go"}`, "Edit a.go?")), 5*time.Second)
 		if _, err := hub.AnswerWith(ctx, "alpha", first.ID, AnswerInput{Decision: DecisionApproveRun}, alice); err != nil {
 			t.Fatal(err)
 		}
 		waitDecided(t, done)
 		for _, file := range []string{"b.go", "c.go", "d.go"} {
-			again, err := hub.CreateAndWait(ctx, shellIn("Edit", `{"file_path":"`+file+`"}`, "Edit "+file+"?"), 5*time.Second)
+			again, err := hub.CreateAndWait(ctx, secfixAgentAsksVouched(shellIn("Edit", `{"file_path":"`+file+`"}`, "Edit "+file+"?")), 5*time.Second)
 			if err != nil || again.Status != AskApproved || again.Note != AllowedForRunNote {
 				t.Fatalf("Edit %s = %+v, %v; want allowed for this run", file, again, err)
 			}

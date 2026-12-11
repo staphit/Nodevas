@@ -363,14 +363,23 @@ func (s *Server) UseAgentsDB(database *db.DB) {
 	}
 }
 
+// runnersChangedEvery is the most often runners-changed goes out.
+const runnersChangedEvery = time.Second
+
 // UseRunnersDB enables runners (nodevas runner) against the workspace
 // database. Call it before Handler. Without it the runner endpoints do not
 // exist and a runner token opens nothing.
 func (s *Server) UseRunnersDB(database *db.DB) {
 	s.useDatabase(database)
+	// runners-changed goes to every browser on the hub, and each one showing
+	// the runner list refetches it. It names nothing, so a burst of changes
+	// (a runner's hellos, a reconnect loop) folds into one now and one at the
+	// end of the interval, with the throttle building-changed uses: no runner
+	// can turn what it sends into a flood that drops browsers.
+	runnerPings := newBuildingPings(runnersChangedEvery)
 	s.runners = runners.NewRegistry(database, func() {
-		if s.hub != nil {
-			s.hub.Broadcast(runnerwire.ChangedEvent, "")
+		if hub := s.hub; hub != nil {
+			runnerPings.ping(runnerwire.ChangedEvent, func(event string) { hub.Broadcast(event, "") })
 		}
 	})
 	s.runs = runs.NewDispatcher(runs.NewStore(database), s.runners,

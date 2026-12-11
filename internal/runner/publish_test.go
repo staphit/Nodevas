@@ -204,9 +204,10 @@ func TestFitChanges(t *testing.T) {
 	if len(raw) > runnerwire.MaxChangesMessageBytes {
 		t.Fatalf("message of %d bytes", len(raw))
 	}
-	if changes.Patch != "" || !changes.PatchTruncated || len(changes.Files) != 3 || changes.Files[1].Path != "bad\uFFFDname" ||
-		len(changes.Files[2].Path) != maxFilePath {
-		t.Fatalf("fitted: truncated %v, files %d", changes.PatchTruncated, len(changes.Files))
+	// The path over maxFilePath is left out, not cut, and the total says so.
+	if changes.Patch != "" || !changes.PatchTruncated || len(changes.Files) != 2 || changes.Files[1].Path != "bad\uFFFDname" ||
+		changes.FilesTotal != 4 || !changes.FilesIncomplete() {
+		t.Fatalf("fitted: truncated %v, files %d of %d", changes.PatchTruncated, len(changes.Files), changes.FilesTotal)
 	}
 
 	// A patch that fits once escaped is kept, even over MaxMessageBytes.

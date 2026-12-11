@@ -191,7 +191,10 @@ func (j *jobs) checkPR(ctx context.Context, r *run) (prCheck, string) {
 	if err != nil || strings.TrimSpace(raw) == "" {
 		return prCheck{}, "the repository has no origin remote"
 	}
-	origin, prRepo := repoKey(strings.TrimSpace(raw)), prRepoKey(job.PRURL)
+	// The origin goes to the hub in the decline reason, so it is read
+	// without its credentials first: git logs in with passwords Go's URL
+	// parser refuses, and repoKey's scp-like fallback would keep them.
+	origin, prRepo := repoKey(runnerwire.PublicRemote(strings.TrimSpace(raw))), prRepoKey(job.PRURL)
 	if origin == "" || prRepo == "" || origin != prRepo {
 		return prCheck{}, fmt.Sprintf("pull request %s is not in this repository (origin is %s)", job.PRURL,
 			orDash(origin))

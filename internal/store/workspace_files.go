@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"nodevas/internal/locale"
+	"nodevas/internal/pathfold"
 )
 
 // Workspace files for the Explorer's Files tab: the project root's files,
@@ -74,9 +75,12 @@ var (
 )
 
 // SecretName reports whether a file or directory named name may hold
-// secrets and so is never shown.
+// secrets and so is never shown. The name is folded the way a
+// case-insensitive file system folds it (pathfold): a macOS hub opens
+// ſecrets.yaml, with a long s, as secrets.yaml, and keeps that name in the
+// real path it reports.
 func SecretName(name string) bool {
-	n := strings.ToLower(name)
+	n := pathfold.Fold(name)
 	switch {
 	case secretDirNames[n], secretFileNames[n]:
 		return true

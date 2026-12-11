@@ -26,15 +26,15 @@ const (
 // the review. Like a merge approval, it is a person's decision about agents'
 // work: an agent is refused, and so is anyone but the pipeline's creator, the
 // runner's owner or an administrator — unless the pipeline lets any editor of
-// its project review (humanAnyEditor), which the members gate has already
-// checked this caller is, for this project.
+// its project review (humanAnyEditor) and this caller is one (anyEditor; the
+// members gate checks it too, for a POST).
 func (a *API) review(c *gin.Context) {
 	actor := auth.ActorFrom(c.Request)
 	if actor.IsAgent() {
 		httpx.Coded(c, http.StatusForbidden, "PERMISSION_DENIED", locale.Errorf("agents cannot review for a person", "agent 不能代替人審查"), nil)
 		return
 	}
-	_, projectName, ok := a.requestProject(c)
+	st, projectName, ok := a.requestProject(c)
 	if !ok {
 		return
 	}
@@ -53,7 +53,7 @@ func (a *API) review(c *gin.Context) {
 	}
 	p, err := a.d.Store().Pipeline(c.Request.Context(), c.Param("id"))
 	if errors.Is(err, runs.ErrNotFound) || (err == nil && (p.Project != projectName ||
-		!(actor.IsAdmin() || p.CreatedBy == actor.ID || p.OwnerID == actor.ID || p.Pipeline.HumanAnyEditor))) {
+		!(actor.IsAdmin() || p.CreatedBy == actor.ID || p.OwnerID == actor.ID || a.anyEditor(c, st, p.Pipeline)))) {
 		notFound(c, "pipeline")
 		return
 	}

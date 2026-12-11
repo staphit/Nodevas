@@ -114,7 +114,13 @@ func (s *Store) historyGitOnce(ctx context.Context) (WorkspaceGit, error) {
 	}
 	// No optional locks: status would otherwise refresh the index under
 	// index.lock, and a commit starting meanwhile would fail on it.
-	raw, err := repo.Run(ctx, []string{"GIT_OPTIONAL_LOCKS=0"}, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal")
+	// No submodules: Nodevas never records one, and an entry for one (the
+	// history's index and commits come with the project folder) would have
+	// status run git inside that folder, with its own config, which no
+	// setting here reaches. The flag, unlike any config, also overrides a
+	// .gitmodules in the project.
+	raw, err := repo.Run(ctx, []string{"GIT_OPTIONAL_LOCKS=0"}, "status", "--porcelain=v1", "-z", "--no-renames",
+		"--untracked-files=normal", "--ignore-submodules=all")
 	if err != nil {
 		return out, err
 	}

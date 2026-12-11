@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"nodevas/internal/copilot/provider"
+	"nodevas/internal/engine"
 	"nodevas/internal/runnerwire"
 	"nodevas/internal/safego"
 )
@@ -85,6 +86,8 @@ type RunInfo struct {
 	// (Options.PlanDraft reads it); Agent and Model are who planned it.
 	Draft        bool
 	Agent, Model string
+	// Role is the agent role the run acted in ("" legacy).
+	Role string
 }
 
 // GoalTask is one task under a goal, as the follow-up lists it.
@@ -98,6 +101,9 @@ type GoalTask struct {
 	// ended. A revision never changes a task that is settled or under way.
 	Status string
 	Active bool
+	// Type is the node's resolved type and WriteAccess its write_access.
+	Type        engine.NodeType
+	WriteAccess string
 }
 
 // Goal is a goal node and its tasks in dependency order.

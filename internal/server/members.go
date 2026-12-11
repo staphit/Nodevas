@@ -175,6 +175,22 @@ func (s *Server) projectWritable(r *http.Request, dir string) bool {
 // be read is an error, not a refusal: the caller tries again rather than stopping
 // work over a passing fault.
 func (s *Server) AccountMayWrite(ctx context.Context, name, accountID string) (bool, error) {
+	return s.accountMay(ctx, name, accountID, members.Access.CanWrite)
+}
+
+// AccountMayRead reports whether the account accountID may read the project
+// named name, by AccountMayWrite's rules. A project named outside the
+// request's own (a copilot conversation's, from its body) never meets the
+// members gate, so the copilot asks this instead. A name that does not
+// resolve is refused as a restricted one is, so the answer tells nothing
+// about which names exist.
+func (s *Server) AccountMayRead(ctx context.Context, name, accountID string) (bool, error) {
+	return s.accountMay(ctx, name, accountID, members.Access.CanRead)
+}
+
+// accountMay is AccountMayWrite and AccountMayRead, with what the account's
+// access must allow.
+func (s *Server) accountMay(ctx context.Context, name, accountID string, allows func(members.Access) bool) (bool, error) {
 	if s.members == nil {
 		return true, nil
 	}
@@ -193,7 +209,7 @@ func (s *Server) AccountMayWrite(ctx context.Context, name, accountID string) (b
 		}
 		actor = current
 	}
-	return s.members.Access(actor, project.Key(st.Root())).CanWrite(), nil
+	return allows(s.members.Access(actor, project.Key(st.Root()))), nil
 }
 
 // projectAccess is the catalog's view of membership.

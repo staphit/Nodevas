@@ -40,9 +40,17 @@ var builtinSettled = map[Status]bool{
 
 // Settled reports whether a status satisfies whatever depends on it. A
 // project-defined state does when it is marked settled.
+//
+// Only a custom state can be defined that way. A definition named after a
+// built-in status ("ready", "in_progress") is ignored: with {id: ready,
+// settled: true} every untouched node would count as finished, and every
+// prerequisite and people-only gate behind it would open.
 func Settled(status Status, definitions []StatusDefinition) bool {
 	if builtinSettled[status] {
 		return true
+	}
+	if !IsCustomStatusID(string(status)) {
+		return false
 	}
 	for _, definition := range definitions {
 		if definition.ID == string(status) && definition.Settled {

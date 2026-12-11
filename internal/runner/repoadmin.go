@@ -82,7 +82,11 @@ func (c *Client) adminSlot() chan struct{} {
 
 // repoAdmin answers a repo_admin from the hub of the runner whose owner is
 // ownerID.
-func (c *Client) repoAdmin(ctx context.Context, ownerID string, req runnerwire.RepoAdminRequest) repoAdminAnswer {
+func (c *Client) repoAdmin(ctx context.Context, ownerID string, req runnerwire.RepoAdminRequest) (answer repoAdminAnswer) {
+	// A repo read back from the settings (already added, removed, its test
+	// command set) has the origin URL as it was saved, perhaps by an older
+	// runner with a token in it: the answer goes to the hub without one.
+	defer func() { answer.done = publicRepoAdminDone(answer.done) }()
 	done := runnerwire.RepoAdminDone{ID: req.ID}
 	if ownerID == "" || req.AccountID != ownerID {
 		return c.adminFailed(done, runnerwire.RepoAdminErrRefused, "only this runner's owner may change its repos")
@@ -118,6 +122,27 @@ func (c *Client) repoAdmin(ctx context.Context, ownerID string, req runnerwire.R
 		return c.setRepoTest(done, req)
 	}
 	return c.adminFailed(done, runnerwire.RepoAdminErrBadRequest, "unknown repo operation %q", truncate(req.Op, 40))
+}
+
+// publicRepoAdminDone is done with each repo's origin URL as it may leave
+// the runner (runnerwire.PublicRemote). The repos are copies: done may point
+// at one the settings still hold.
+func publicRepoAdminDone(done runnerwire.RepoAdminDone) runnerwire.RepoAdminDone {
+	public := func(repo *runnerwire.Repo) *runnerwire.Repo {
+		if repo == nil {
+			return nil
+		}
+		out := *repo
+		out.Remote = runnerwire.PublicRemote(out.Remote)
+		return &out
+	}
+	done.Repo = public(done.Repo)
+	if done.Inspect != nil {
+		inspect := *done.Inspect
+		inspect.Repo = public(inspect.Repo)
+		done.Inspect = &inspect
+	}
+	return done
 }
 
 // adminFailed is done with code and the error, logged.
@@ -187,7 +212,8 @@ func (c *Client) inspectFolder(ctx context.Context, path string) (runnerwire.Rep
 		}
 		repo := runnerwire.Repo{ID: RepoID(top), Name: filepath.Base(top), Path: top}
 		if remote, err := adminGit(ctx, gitBin, top, repoGitTimeout, "remote", "get-url", "origin"); err == nil {
-			repo.Remote = firstLine(remote)
+			// Without a token it may carry, as InspectRepo.
+			repo.Remote = runnerwire.PublicRemote(firstLine(remote))
 		}
 		for _, existing := range c.cfg().Repos {
 			if existing.ID == repo.ID {

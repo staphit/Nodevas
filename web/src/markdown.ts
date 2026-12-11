@@ -69,6 +69,26 @@ export interface SanitizeOptions {
   remoteMedia?: boolean;
 }
 
+/**
+ * True when loading `src` as an image fetches nothing from another host.
+ * Judged on the URL the browser will actually load, never on how the text
+ * starts: the URL parser reads "\" as "/" and drops tabs and newlines, so
+ * "/\evil.example/x" and "/<tab>/evil.example/x" both go to evil.example.
+ * The page's own address is the base the browser uses too (CSP base-uri
+ * 'none' rules out a <base>). The page's own origin covers relative paths
+ * and a blob: URL this page made; a data: image is inline bytes.
+ */
+function staysOnThisHub(src: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(src, window.location.href);
+  } catch {
+    return false;
+  }
+  if (url.protocol === "data:") return /^image\//i.test(url.pathname);
+  return url.origin === window.location.origin;
+}
+
 /** Shared HTML cleaning: also used to preview an HTML subpage. */
 export function sanitizeHTML(html: string, options: SanitizeOptions = {}): string {
   const sanitized = DOMPurify.sanitize(html, {
@@ -95,7 +115,7 @@ export function sanitizeHTML(html: string, options: SanitizeOptions = {}): strin
   if (options.remoteMedia === false) {
     for (const image of document.body.querySelectorAll("img")) {
       const src = image.getAttribute("src") ?? "";
-      if (/^(\/(?!\/)|data:image\/|blob:)/i.test(src)) continue;
+      if (staysOnThisHub(src)) continue;
       const link = document.createElement("a");
       link.textContent = image.getAttribute("alt") || src;
       if (/^https?:/i.test(src)) link.href = src;

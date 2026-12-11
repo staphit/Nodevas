@@ -49,7 +49,12 @@ const RESPAWN_MAX_ATTEMPTS = 6;
 const RENDERER_CRASH_WINDOW_MS = 60_000;
 const RENDERER_CRASH_LIMIT = 3;
 
-log.initialize();
+// log.initialize() is left out on purpose: all it adds is a preload in every
+// page, an IPC channel into this process (window.__electronLog) that lets a
+// page, a remote hub's included, write main.log lines and open native error
+// dialogs. Nothing here logs from the page. For the same reason this
+// process's own log lines are not sent to the pages either.
+log.transports.ipc.level = false;
 autoUpdater.logger = log;
 autoUpdater.autoDownload = false;
 autoUpdater.autoInstallOnAppQuit = true;
@@ -801,6 +806,18 @@ if (!hasSingleInstanceLock) {
 
   app.on("web-contents-created", (_event, contents) => {
     applyNavigationPolicy(contents);
+  });
+
+  // A server may ask for a client certificate during the TLS handshake, and
+  // unless this event is handled Electron sends the first one in the OS
+  // store without asking. Any https image in a document shown here would
+  // then learn who the user is (name, email, organisation) from a work or
+  // smart-card certificate. Nodevas needs none, so it never sends one: the
+  // handshake goes on without a certificate.
+  app.on("select-client-certificate", (event, _contents, url, _list, callback) => {
+    event.preventDefault();
+    log.warn("Sent no client certificate", { url });
+    callback();
   });
 
   app.whenReady()

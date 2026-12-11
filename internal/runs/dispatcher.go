@@ -62,6 +62,13 @@ type Dispatcher struct {
 	usageMu sync.Mutex
 	usageAt map[string]time.Time
 
+	// ciRedAt paces each run's red-CI notification (PR): per run, the time
+	// by which the notifications told so far are paid off at one per
+	// CIRedNotifyInterval. Only runs told within the last few intervals are
+	// kept.
+	ciRedMu sync.Mutex
+	ciRedAt map[string]time.Time
+
 	// Agent roles: onApproved marks a node done when its staged pipeline is
 	// approved; evidence records red/green/guard/judge evidence on the
 	// node's journal. Either may be nil.
@@ -92,6 +99,18 @@ type Dispatcher struct {
 // announcement makes every browser watching the project reload that node's
 // runs, so it is kept to what an energy bar needs.
 const UsageAnnounceInterval = 15 * time.Second
+
+// A red CI is told (run-notify) at most CIRedNotifyBurst times at once per
+// run, then once per CIRedNotifyInterval. The runner says what CI shows, and
+// every browser in the project fetches the run and the day's budget on each
+// notification, so a runner flipping a run's CI between red and pending
+// must not be able to keep them all busy. An honest runner checks a PR at
+// most every 30 seconds and red, something else, red again takes two checks,
+// so it never meets the pace.
+const (
+	CIRedNotifyBurst    = 3
+	CIRedNotifyInterval = 30 * time.Second
+)
 
 // Update is one change an observer hears about: a run (status, changes, PR,
 // CI, merge, verdict) or, with Pipeline set, a pipeline's state. Observers
@@ -461,10 +480,16 @@ func (d *Dispatcher) Events(ctx context.Context, runnerID, runID string, events 
 	if len(events) > runnerwire.MaxEventsPerMessage {
 		events = events[:runnerwire.MaxEventsPerMessage]
 	}
-	if _, err := d.store.AppendEvents(ctx, runID, events); err != nil {
+	added, err := d.store.AppendEvents(ctx, runID, events)
+	if err != nil {
 		return err
 	}
-	d.notifyEvents(r)
+	// Only a batch that stored something is news to the browsers following
+	// the run: a resend of events the hub already has, or any past the cap,
+	// must not keep the project's sockets busy for nothing.
+	if added > 0 {
+		d.notifyEvents(r)
+	}
 	if carriesUsage(events) {
 		d.usageChanged(r)
 	}
@@ -536,7 +561,7 @@ func (d *Dispatcher) PR(ctx context.Context, runnerID, runID string, pr runnerwi
 	}
 	if changed {
 		d.notifyChanged(r)
-		if r.CIStatus == runnerwire.CIFailure && before.CIStatus != runnerwire.CIFailure {
+		if r.CIStatus == runnerwire.CIFailure && before.CIStatus != runnerwire.CIFailure && d.ciRedDue(r.ID) {
 			d.notifyRun(r)
 		}
 		// A pipeline whose implement run ended before its PR was reported
@@ -550,6 +575,39 @@ func (d *Dispatcher) PR(ctx context.Context, runnerID, runID string, pr runnerwi
 		}
 	}
 	return nil
+}
+
+// ciRedDue reports whether a run's CI turning red may be told now, and if so
+// counts it (CIRedNotifyBurst, CIRedNotifyInterval). The PR and its CI are
+// stored and announced as a runs change either way, so the run still shows
+// red; only the notification is left out.
+func (d *Dispatcher) ciRedDue(runID string) bool {
+	now := time.Now
+	if d.now != nil {
+		now = d.now
+	}
+	at := now()
+	d.ciRedMu.Lock()
+	defer d.ciRedMu.Unlock()
+	// A run whose notifications are all paid off is as good as never told:
+	// dropping it keeps the map to the runs told lately.
+	for id, paid := range d.ciRedAt {
+		if !paid.After(at) {
+			delete(d.ciRedAt, id)
+		}
+	}
+	paid := at
+	if last := d.ciRedAt[runID]; last.After(at) {
+		paid = last
+	}
+	if paid.Sub(at) > (CIRedNotifyBurst-1)*CIRedNotifyInterval {
+		return false
+	}
+	if d.ciRedAt == nil {
+		d.ciRedAt = map[string]time.Time{}
+	}
+	d.ciRedAt[runID] = paid.Add(CIRedNotifyInterval)
+	return true
 }
 
 // Finish applies a runner's finish, then offers it the next queued run.

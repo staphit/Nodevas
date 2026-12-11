@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"nodevas/internal/copilot/provider"
+	"nodevas/internal/engine"
+	"nodevas/internal/identity"
 	"nodevas/internal/runnerwire"
 )
 
@@ -246,22 +248,22 @@ type boardWrites struct {
 }
 
 func (b *boardWrites) install(opts *Options) {
-	opts.SkipTask = func(_ context.Context, project, nodeID, by, note string) error {
+	opts.SkipTask = func(_ context.Context, project, nodeID string, as identity.Actor, note string) error {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if nodeID == b.fail {
 			return errors.New("the board refused")
 		}
-		b.skipped = append(b.skipped, project+"/"+nodeID+"|"+by+"|"+note)
+		b.skipped = append(b.skipped, project+"/"+nodeID+"|"+as.Name+"|"+note)
 		return nil
 	}
-	opts.NoteTask = func(_ context.Context, project, nodeID, accountID, note string) error {
+	opts.NoteTask = func(_ context.Context, project, nodeID string, as identity.Actor, note string) error {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if nodeID == b.fail {
 			return errors.New("the board refused")
 		}
-		b.noted = append(b.noted, project+"/"+nodeID+"|"+accountID+"|"+note)
+		b.noted = append(b.noted, project+"/"+nodeID+"|"+as.ID+"|"+note)
 		return nil
 	}
 }
@@ -273,14 +275,15 @@ func (b *boardWrites) all() (skipped, noted []string) {
 }
 
 // revisedRuns is the board after a replan: the four tasks as before, and t5
-// it added after t2.
+// it added after t2. All are Task nodes anyone may write.
 func revisedRuns() *fakeRuns {
+	task := (*engine.Graph)(nil).TypeOfKind("task")
 	return &fakeRuns{runs: map[string]RunInfo{}, goal: Goal{Title: "Login page", Tasks: []GoalTask{
-		{ID: "t1", Title: "Add the users table", Status: "done"},
-		{ID: "t2", Title: "Write the login form", After: []string{"t1"}, Status: "in_progress"},
-		{ID: "t3", Title: "Add PDF export", After: []string{"t1"}, Status: "ready"},
-		{ID: "t4", Title: "Email the admin", After: []string{"t2"}, Status: "ready", Active: false},
-		{ID: "t5", Title: "Add the SSO button", After: []string{"t2"}, Status: "ready"},
+		{ID: "t1", Title: "Add the users table", Status: "done", Type: task},
+		{ID: "t2", Title: "Write the login form", After: []string{"t1"}, Status: "in_progress", Type: task},
+		{ID: "t3", Title: "Add PDF export", After: []string{"t1"}, Status: "ready", Type: task},
+		{ID: "t4", Title: "Email the admin", After: []string{"t2"}, Status: "ready", Active: false, Type: task},
+		{ID: "t5", Title: "Add the SSO button", After: []string{"t2"}, Status: "ready", Type: task},
 	}}}
 }
 
