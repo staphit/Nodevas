@@ -34,6 +34,12 @@ test("every agent is started read-only, with the prompt on stdin", () => {
     ["glob", "grep", "list", "read"],
   );
   assert.equal(config.permission.external_directory, "deny");
+  // And each tool that writes, runs or goes online is denied by name: a version
+  // that did not know the catch-all would otherwise fall back to allowing edits.
+  for (const tool of ["edit", "bash", "webfetch", "websearch"]) assert.equal(config.permission[tool], "deny", tool);
+  // A second question in the same session.
+  assert.deepEqual(invocation("opencode", { ...at, session: "ses_abc123" }).args.slice(-2), ["--session", "ses_abc123"]);
+  assert.throws(() => invocation("opencode", { ...at, session: "x; rm -rf /" }), /session/);
   assert.equal(opencode.env.OPENCODE_DISABLE_PROJECT_CONFIG, "1");
   assert.equal(opencode.env.OPENCODE_DISABLE_AUTOUPDATE, "1");
 
@@ -146,4 +152,64 @@ test("runAgent starts the CLI, feeds the prompt and returns the answer", async (
     start: async () => ({ code: null, stdout: "", stderr: "", timedOut: true }),
   });
   assert.deepEqual(slow, { ok: false, error: "timed out" });
+});
+
+test("an agent that finished without the answer is asked once more, in the same session", async () => {
+  const line = (text, session = "ses_abc123") => JSON.stringify({ type: "text", sessionID: session, part: { type: "text", text } });
+  const ask = async (stdouts, extra = {}) => {
+    const calls = [];
+    const result = await runAgent("opencode", {
+      prompt: "review this",
+      cwd: "/tmp/review",
+      path: "/usr/local/bin/opencode",
+      timeoutMs: 30 * 60_000,
+      accept: (text) => text.includes('"verdict"'),
+      nudge: "Reply now with the JSON object.",
+      start: async ({ args, input, timeoutMs }) => {
+        calls.push({ args, input, timeoutMs });
+        return stdouts[calls.length - 1];
+      },
+      ...extra,
+    });
+    return { result, calls };
+  };
+  const summary = { code: 0, stdout: line("## Objective\nReview the change."), stderr: "" };
+  const json = { code: 0, stdout: line('{"verdict":"pass","findings":[]}'), stderr: "" };
+
+  const nudged = await ask([summary, json]);
+  assert.deepEqual(nudged.result, { ok: true, text: '{"verdict":"pass","findings":[]}' });
+  assert.equal(nudged.calls.length, 2);
+  assert.deepEqual(nudged.calls[1].args.slice(-2), ["--session", "ses_abc123"]);
+  assert.equal(nudged.calls[1].input, "Reply now with the JSON object.");
+  assert.ok(nudged.calls[1].timeoutMs <= 5 * 60_000, "the second ask is short");
+
+  // A good first answer is the answer.
+  assert.equal((await ask([json])).calls.length, 1);
+  // A second miss leaves the first answer to be judged.
+  const twice = await ask([summary, summary]);
+  assert.equal(twice.calls.length, 2);
+  assert.deepEqual(twice.result, { ok: true, text: "## Objective\nReview the change." });
+  // An agent that was cut off has not read the change: asking it to answer anyway would pass half a review.
+  const cut = await ask([{ code: null, stdout: line("## Objective"), stderr: "", timedOut: true }]);
+  assert.deepEqual([cut.calls.length, cut.result], [1, { ok: false, error: "timed out" }]);
+  // Nor one that failed outright.
+  assert.equal((await ask([{ code: 1, stdout: line("x"), stderr: "boom" }])).calls.length, 1);
+  // Without accept there is nothing to ask again about.
+  assert.equal((await ask([summary], { accept: undefined })).calls.length, 1);
+});
+
+test("an agent without a session to return to is not asked twice", async () => {
+  let calls = 0;
+  const result = await runAgent("claude", {
+    prompt: "x",
+    cwd: "/tmp/review",
+    path: "/usr/local/bin/claude",
+    accept: () => false,
+    nudge: "again",
+    start: async () => {
+      calls += 1;
+      return { code: 0, stdout: '{"type":"result","is_error":false,"result":"not json"}', stderr: "" };
+    },
+  });
+  assert.deepEqual([calls, result], [1, { ok: true, text: "not json" }]);
 });

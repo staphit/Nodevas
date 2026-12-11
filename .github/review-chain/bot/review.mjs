@@ -11,7 +11,16 @@ export const REVIEW_MARKER = "<!-- review-chain:ai-review -->";
 const SEVERITIES = ["important", "nit", "pre_existing"];
 const MAX_FINDINGS = 50;
 
-/** The last JSON object in text that parses and has a verdict (else the last that parses), or null. */
+// What an agent that stopped without its answer is told, once, in the same session.
+export const NUDGE =
+  "You have not given your answer yet. Reply now with the one JSON object the review asked for (verdict, risk, summary, findings) and nothing else. Do not read any more files.";
+
+// How much an object looks like the answer: a verdict of pass or fail beats a
+// verdict of anything else (a model summing up its task repeats the template,
+// "pass or fail" and all), which beats no verdict.
+const likeness = (value) => (value.verdict === "pass" || value.verdict === "fail" ? 2 : "verdict" in value ? 1 : 0);
+
+/** The JSON object in text that most looks like the answer (the last of them, when several do), or null. */
 export function extractJson(text) {
   const s = String(text ?? "");
   let best = null;
@@ -35,7 +44,7 @@ export function extractJson(text) {
           try {
             const value = JSON.parse(s.slice(start, i + 1));
             if (value && typeof value === "object" && !Array.isArray(value)) {
-              if ("verdict" in value || best === null || !("verdict" in best)) best = value;
+              if (best === null || likeness(value) >= likeness(best)) best = value;
               start = i; // skip what this object contains
             }
           } catch {

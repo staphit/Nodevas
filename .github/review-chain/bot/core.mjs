@@ -8,7 +8,7 @@
 
 import { AI_REVIEW_CONTEXT, APPROVAL_CONTEXT, GATE_CONTEXT, decide } from "../ci.mjs";
 import { DEFAULT_POLICY, parsePolicy } from "../lib/policy.mjs";
-import { REVIEW_MARKER, authorAgent, buildPrompt, outcomeOf, parseReview, pickReviewer, renderReview } from "./review.mjs";
+import { NUDGE, REVIEW_MARKER, authorAgent, buildPrompt, outcomeOf, parseReview, pickReviewer, renderReview } from "./review.mjs";
 
 export const POLICY_PATH = ".github/review-chain/policy.json";
 const ACTIONS = "github-actions[bot]";
@@ -96,6 +96,9 @@ export async function reviewPull(host, number, { agent, model, timeoutMinutes, d
       cwd: workspace.dir,
       model: useModel,
       timeoutMs: (timeoutMinutes ?? policy.review.timeoutMinutes) * 60_000,
+      // An agent that finishes without a review it can be held to is asked once more.
+      accept: (text) => parseReview(text).ok,
+      nudge: NUDGE,
     });
   } finally {
     await workspace.cleanup();

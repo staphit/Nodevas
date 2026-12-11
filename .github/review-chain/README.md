@@ -63,7 +63,7 @@ It wraps the agent CLIs installed on the machine: Claude Code (`claude`), Codex 
 
 Every agent runs read-only, in a scratch folder that holds `diff.patch` and `head/` (the pull request's files, exported as plain files with symlinks removed). It gets no GitHub token. Claude Code and Codex are started without the machine's MCP servers, and OpenCode with an allow-list of reading and searching tools. The pull request's own agent files (`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.mcp.json`…) are renamed to `<name>.pr-copy` in `head/`, and the agent does not run inside `head/`, so none of them is loaded as configuration.
 
-A review that could not run (the agent timed out, or answered with no review) holds the change like a failed one; `prbot review <n> --force` asks again.
+An agent that finishes without a usable answer is asked once more in the same session, where its CLI can return to one (OpenCode): a smaller model that has had to sum up a long session often stops at the summary. A review that still could not be had (the agent timed out, or gave no review) holds the change like a failed one; `prbot review <n> --force` asks again.
 
 `prbot sweep` merges a pull request only when all of these hold: the policy's `mode` is `enforce`; the bot's own judgment says merge; the workflow's `review-chain/gate` on that commit is green and not an observing one; every check has passed; and the pull request targets the default branch. It merges with `gh pr merge --squash --match-head-commit`.
 

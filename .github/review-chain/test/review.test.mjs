@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { REVIEW_MARKER, authorAgent, buildPrompt, extractJson, outcomeOf, parseReview, pickReviewer, renderReview } from "../bot/review.mjs";
+import { NUDGE, REVIEW_MARKER, authorAgent, buildPrompt, extractJson, outcomeOf, parseReview, pickReviewer, renderReview } from "../bot/review.mjs";
 
 const good = {
   verdict: "pass",
@@ -123,4 +123,18 @@ test("a finding with no title leads with its detail", () => {
   const body = renderReview({ agent: "opencode", sha: "a".repeat(40), parsed, outcome: outcomeOf(parsed, {}) });
   assert.match(body, /- \*\*Pre-existing\*\* a\.go:3: Users are dropped\.$/m);
   assert.equal(body.match(/Users are dropped/g).length, 1);
+});
+
+test("an echo of the answer's shape is not taken for the answer", () => {
+  // A model that sums up its task repeats the template, before or after its real answer.
+  const template = '{ "verdict": "pass or fail", "risk": "as_classified or higher", "summary": "...", "findings": [] }';
+  const real = '{"verdict":"fail","summary":"One defect.","findings":[{"severity":"important","file":"a.go","line":1,"title":"t","detail":"d"}]}';
+  for (const text of [`Final format:\n${template}\n\n${real}`, `${real}\n\nAs asked, in the format:\n${template}`]) {
+    const parsed = parseReview(text);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.summary, "One defect.");
+  }
+  // The template alone is still no review.
+  assert.equal(parseReview(`Final format:\n${template}`).ok, false);
+  assert.match(NUDGE, /JSON/);
 });

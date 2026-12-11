@@ -61,6 +61,13 @@ function jsonLines(text) {
 }
 
 const NO_ANSWER = "the agent printed no answer";
+const SESSION_ID = /^[A-Za-z0-9_-]{1,100}$/;
+const sessionId = (id) => {
+  if (!SESSION_ID.test(String(id))) throw new Error("not a session id");
+  return String(id);
+};
+// A second ask is short: the agent has done its reading, and only has to say what it found.
+const NUDGE_TIMEOUT = 5 * 60_000;
 const answer = (text) => (String(text ?? "").trim() === "" ? { error: NO_ANSWER } : { text: String(text).trim() });
 
 /**
@@ -68,7 +75,7 @@ const answer = (text) => (String(text ?? "").trim() === "" ? { error: NO_ANSWER 
  * Returns { args, env, stdin(prompt), read(stdout, { lastMessage }) }, read
  * giving { text } or { error }. outFile is where Codex writes its answer.
  */
-export function invocation(id, { cwd, model, outFile }) {
+export function invocation(id, { cwd, model, outFile, session }) {
   switch (id) {
     case "claude":
       return {
@@ -135,7 +142,7 @@ export function invocation(id, { cwd, model, outFile }) {
       };
     case "opencode":
       return {
-        args: ["run", "--format", "json", "--dir", cwd, ...(model ? ["-m", model] : [])],
+        args: ["run", "--format", "json", "--dir", cwd, ...(model ? ["-m", model] : []), ...(session ? ["--session", sessionId(session)] : [])],
         env: {
           PWD: cwd,
           // An allow-list, with the catch-all first (the last rule that matches
@@ -144,7 +151,20 @@ export function invocation(id, { cwd, model, outFile }) {
           // config adds (an MCP server's tools, a plugin's). deny, not ask:
           // headless, an ask ends the session there and then.
           OPENCODE_CONFIG_CONTENT: JSON.stringify({
-            permission: { "*": "deny", read: "allow", grep: "allow", glob: "allow", list: "allow", external_directory: "deny" },
+            permission: {
+              "*": "deny",
+              read: "allow",
+              grep: "allow",
+              glob: "allow",
+              list: "allow",
+              // By name as well: unset, edit defaults to allow, so a version that
+              // did not know the catch-all must still find these denied.
+              edit: "deny",
+              bash: "deny",
+              webfetch: "deny",
+              websearch: "deny",
+              external_directory: "deny",
+            },
             lsp: false,
             formatter: false,
           }),
@@ -154,11 +174,14 @@ export function invocation(id, { cwd, model, outFile }) {
         stdin: (prompt) => prompt,
         read(stdout) {
           const events = jsonLines(stdout);
+          // The session can be returned to, to ask again for an answer that did not come.
+          const session = events.findLast((e) => typeof e.sessionID === "string" && SESSION_ID.test(e.sessionID))?.sessionID;
           const texts = events.filter((e) => e.type === "text" && typeof e.part?.text === "string").map((e) => e.part.text);
-          if (texts.length > 0) return answer(texts.join("\n"));
+          const withSession = (result) => (session ? { ...result, session } : result);
+          if (texts.length > 0) return withSession(answer(texts.join("\n")));
           const failed = events.findLast((e) => e.type === "error");
           if (failed) return { error: String(failed.error?.message ?? failed.error?.type ?? "the run failed") };
-          return { error: NO_ANSWER };
+          return withSession({ error: NO_ANSWER });
         },
       };
     case "agy":
@@ -256,30 +279,45 @@ const tail = (text, lines = 3) => String(text).trim().split(/\r?\n/).slice(-line
  * Asks agent id one question, read-only, in cwd. Returns { ok: true, text }
  * or { ok: false, error }. path: the CLI's full path (found on PATH when
  * left out).
+ *
+ * accept and nudge: when the agent finishes on its own with an answer that
+ * accept(text) turns down (or with none), and its CLI can return to the
+ * session, it is asked once more with nudge. A weaker model that has had to
+ * sum up a long session often stops at the summary. An agent that was cut
+ * off or that failed is not asked again: it has not finished reading, and
+ * "answer anyway" would pass half a review.
  */
-export async function runAgent(id, { prompt, cwd, model, path, timeoutMs = 20 * 60_000, env = process.env, start: run = start }) {
+export async function runAgent(id, { prompt, cwd, model, path, timeoutMs = 20 * 60_000, env = process.env, start: run = start, accept, nudge }) {
   const file = path ?? (await which(AGENTS[id]?.bin ?? id, env));
   if (!file) return { ok: false, error: `${AGENTS[id]?.label ?? id} is not installed on this machine` };
   const outFile = join(cwd, ".last-message");
-  const how = invocation(id, { cwd, model, outFile });
-  const result = await run({
-    file,
-    args: how.args,
-    cwd,
-    env: { ...childEnv(env), ...how.env },
-    input: how.stdin(prompt),
-    timeoutMs,
-  });
-  if (result.timedOut) return { ok: false, error: "timed out" };
-  let lastMessage = "";
-  if (id === "codex") {
-    lastMessage = await readFile(outFile, "utf8").catch(() => "");
-    await rm(outFile, { force: true }).catch(() => {});
+
+  /** One run of the CLI: { ok, text | error, session, finished }. */
+  const once = async (input, { session, limit }) => {
+    const how = invocation(id, { cwd, model, outFile, session });
+    const result = await run({ file, args: how.args, cwd, env: { ...childEnv(env), ...how.env }, input: how.stdin(input), timeoutMs: limit });
+    if (result.timedOut) return { ok: false, error: "timed out", finished: false };
+    let lastMessage = "";
+    if (id === "codex") {
+      lastMessage = await readFile(outFile, "utf8").catch(() => "");
+      await rm(outFile, { force: true }).catch(() => {});
+    }
+    const read = how.read(result.stdout, { lastMessage });
+    if (result.code !== 0) {
+      const why = read.error && read.error !== NO_ANSWER ? read.error : tail(result.stderr) || tail(result.stdout) || "no output";
+      return { ok: false, error: `exit ${result.code}: ${why}`, finished: false };
+    }
+    const noAnswer = read.error === NO_ANSWER;
+    if (read.error && !noAnswer) return { ok: false, error: read.error, finished: false };
+    return noAnswer ? { ok: false, error: read.error, session: read.session, finished: true } : { ok: true, text: read.text, session: read.session, finished: true };
+  };
+  const plain = (r) => (r.ok ? { ok: true, text: r.text } : { ok: false, error: r.error });
+
+  const first = await once(prompt, { limit: timeoutMs });
+  const missed = first.finished && !(first.ok && (!accept || accept(first.text)));
+  if (accept && nudge && missed && first.session) {
+    const second = await once(nudge, { session: first.session, limit: Math.min(timeoutMs, NUDGE_TIMEOUT) });
+    if (second.ok && accept(second.text)) return plain(second);
   }
-  const read = how.read(result.stdout, { lastMessage });
-  if (result.code !== 0) {
-    const why = read.error && read.error !== NO_ANSWER ? read.error : tail(result.stderr) || tail(result.stdout) || "no output";
-    return { ok: false, error: `exit ${result.code}: ${why}` };
-  }
-  return read.error ? { ok: false, error: read.error } : { ok: true, text: read.text };
+  return plain(first);
 }

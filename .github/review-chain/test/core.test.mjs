@@ -86,6 +86,10 @@ test("a review asks another agent than the author's, then reports on the commit"
   assert.equal(result.state, "pass");
   assert.equal(result.agent, "codex", "Claude wrote it, so Codex reads it");
   assert.equal(w.asked[0].cwd, "/tmp/ws");
+  // The agent is told what counts as an answer, so one that stops short can be asked again.
+  assert.equal(w.asked[0].accept(pass), true);
+  assert.equal(w.asked[0].accept("## Objective\nReview the change."), false);
+  assert.match(w.asked[0].nudge, /JSON/);
   assert.match(w.asked[0].prompt, /Review #7 at low risk\./);
   assert.match(w.asked[0].prompt, /Every UI string is in i18n\.ts\./);
   assert.deepEqual(w.posted, [{ sha: SHA, context: AI_REVIEW_CONTEXT, state: "success", description: "codex: no findings" }]);
